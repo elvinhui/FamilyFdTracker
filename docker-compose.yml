@@ -14,16 +14,26 @@ services:
     networks:
       - secure_net
 
-  tunnel:
-    image: cloudflare/cloudflared:latest
-    container_name: secure_tunnel
+  caddy:
+    image: caddy:alpine
+    container_name: caddy_proxy
     restart: unless-stopped
     env_file:
       - .env
-    command: tunnel --no-autoupdate run --token ${CF_TOKEN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
     networks:
       - secure_net
 
 networks:
   secure_net:
     driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

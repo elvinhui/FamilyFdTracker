@@ -2,7 +2,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 import os
 import uuid
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 class DynamoDBHandler:
     def __init__(self):
@@ -70,3 +70,78 @@ class DynamoDBHandler:
             self.table.put_item(Item=item)
             return True
         return False
+
+    def get_deposit_by_id(self, deposit_id: str, status: str = 'ACTIVE') -> Optional[Dict[str, Any]]:
+        try:
+            response = self.table.get_item(
+                Key={
+                    'deposit_id': deposit_id,
+                    'status': status
+                }
+            )
+            return response.get('Item')
+        except Exception as e:
+            print(f"Error getting deposit {deposit_id}: {e}")
+            return None
+
+    def update_deposit(self, deposit_id: str, updates: Dict[str, Any], status: str = 'ACTIVE') -> bool:
+        if not updates:
+            return False
+
+        clean_updates = dict(updates)
+        if 'account_full' in clean_updates:
+            clean_updates['account_tail'] = self.mask_account(clean_updates.pop('account_full'))
+
+        if 'principal_amount' in clean_updates:
+            clean_updates['principal_amount'] = str(clean_updates['principal_amount'])
+        if 'principal' in clean_updates:
+            clean_updates['principal_amount'] = str(clean_updates.pop('principal'))
+        if 'interest_rate' in clean_updates:
+            clean_updates['interest_rate'] = str(clean_updates['interest_rate'])
+
+        set_clauses = []
+        expression_attribute_names = {}
+        expression_attribute_values = {}
+
+        for key, value in clean_updates.items():
+            attr_name = f"#attr_{key}"
+            val_name = f":val_{key}"
+            set_clauses.append(f"{attr_name} = {val_name}")
+            expression_attribute_names[attr_name] = key
+            expression_attribute_values[val_name] = value
+
+        if not set_clauses:
+            return False
+
+        update_expression = "SET " + ", ".join(set_clauses)
+
+        try:
+            self.table.update_item(
+                Key={
+                    'deposit_id': deposit_id,
+                    'status': status
+                },
+                UpdateExpression=update_expression,
+                ExpressionAttributeNames=expression_attribute_names,
+                ExpressionAttributeValues=expression_attribute_values
+            )
+            return True
+        except Exception as e:
+            print(f"Error updating deposit {deposit_id}: {e}")
+            return False
+
+    def archive_deposit(self, deposit_id: str, current_status: str = 'ACTIVE') -> bool:
+        return self.update_status(deposit_id, current_status, 'CLOSED')
+
+    def delete_deposit(self, deposit_id: str, status: str = 'ACTIVE') -> bool:
+        try:
+            self.table.delete_item(
+                Key={
+                    'deposit_id': deposit_id,
+                    'status': status
+                }
+            )
+            return True
+        except Exception as e:
+            print(f"Error deleting deposit {deposit_id}: {e}")
+            return False
