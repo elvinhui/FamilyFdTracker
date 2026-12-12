@@ -40,12 +40,20 @@ class DynamoDBHandler:
         )
         return response.get('Items', [])
 
-    def get_deposits_by_maturity_date(self, target_date: str) -> List[Dict[str, Any]]:
-        response = self.table.query(
-            IndexName='MaturityDateIndex',
-            KeyConditionExpression=Key('status').eq('ACTIVE') & Key('maturity_date').eq(target_date)
-        )
-        return response.get('Items', [])
+    def get_active_deposits_maturing_by(self, end_date: str) -> List[Dict[str, Any]]:
+        """All ACTIVE deposits with maturity_date <= end_date (includes overdue), across all pages."""
+        query_kwargs = {
+            'IndexName': 'MaturityDateIndex',
+            'KeyConditionExpression': Key('status').eq('ACTIVE') & Key('maturity_date').lte(end_date),
+        }
+        items = []
+        while True:
+            response = self.table.query(**query_kwargs)
+            items.extend(response.get('Items', []))
+            last_key = response.get('LastEvaluatedKey')
+            if not last_key:
+                return items
+            query_kwargs = {**query_kwargs, 'ExclusiveStartKey': last_key}
 
     def update_status(self, deposit_id: str, current_status: str, new_status: str) -> bool:
         # DynamoDB requires the full primary key (Partition + Sort) to update/delete

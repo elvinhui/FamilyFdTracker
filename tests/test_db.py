@@ -129,6 +129,20 @@ class TestDynamoDBHandler(unittest.TestCase):
         self.assertFalse(self.handler.archive_deposit('ghost-id'))
         self.mock_client.transact_write_items.assert_not_called()
 
+    def test_get_active_deposits_maturing_by_follows_pagination(self):
+        self.mock_table.query.side_effect = [
+            {'Items': [{'deposit_id': 'a'}], 'LastEvaluatedKey': {'k': 1}},
+            {'Items': [{'deposit_id': 'b'}]},
+        ]
+        result = self.handler.get_active_deposits_maturing_by('2026-12-19')
+        self.assertEqual([d['deposit_id'] for d in result], ['a', 'b'])
+        self.assertEqual(self.mock_table.query.call_count, 2)
+        first_kwargs = self.mock_table.query.call_args_list[0][1]
+        second_kwargs = self.mock_table.query.call_args_list[1][1]
+        self.assertEqual(first_kwargs['IndexName'], 'MaturityDateIndex')
+        self.assertNotIn('ExclusiveStartKey', first_kwargs)
+        self.assertEqual(second_kwargs['ExclusiveStartKey'], {'k': 1})
+
     def test_delete_deposit(self):
         self.mock_table.delete_item.return_value = {'ResponseMetadata': {'HTTPStatusCode': 200}}
         success = self.handler.delete_deposit('dep-123')
