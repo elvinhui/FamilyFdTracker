@@ -14,6 +14,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY . .
 
+# 以非 root 用户运行，降低容器被攻破后的影响
+RUN useradd --create-home --uid 1000 appuser
+USER appuser
+
 # Expose Streamlit port
 EXPOSE 8501
 

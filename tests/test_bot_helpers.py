@@ -163,5 +163,18 @@ class TestBotHelpers(unittest.TestCase):
         self.assertEqual(parse_gemini_deposit_list("not json at all"), [])
         self.assertEqual(parse_gemini_deposit_list('"just a string"'), [])
 
+    def test_format_deposit_card_escapes_html(self):
+        deposit = {'bank_code': 'A<B>&', 'account_tail': '****1234', 'principal_amount': '1',
+                   'interest_rate': '3.85', 'maturity_date': '<x>'}
+        text = format_deposit_card(deposit)
+        self.assertIn('A&lt;B&gt;&amp;', text)
+        self.assertIn('&lt;x&gt;', text)
+        self.assertNotIn('<x>', text)
+
+    def test_format_deposit_list_uses_html_bold(self):
+        text = format_deposit_list([{'bank_code': 'MBB'}])
+        self.assertIn('<b>', text)
+        self.assertNotIn('*当前', text)
+
 if __name__ == '__main__':
     unittest.main()

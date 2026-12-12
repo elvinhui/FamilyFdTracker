@@ -143,6 +143,17 @@ class TestDynamoDBHandler(unittest.TestCase):
         self.assertNotIn('ExclusiveStartKey', first_kwargs)
         self.assertEqual(second_kwargs['ExclusiveStartKey'], {'k': 1})
 
+    def test_get_all_active_deposits_queries_index_with_pagination(self):
+        self.mock_table.query.side_effect = [
+            {'Items': [{'deposit_id': 'a'}], 'LastEvaluatedKey': {'k': 1}},
+            {'Items': [{'deposit_id': 'b'}]},
+        ]
+        result = self.handler.get_all_active_deposits()
+        self.assertEqual([d['deposit_id'] for d in result], ['a', 'b'])
+        self.mock_table.scan.assert_not_called()
+        self.assertEqual(self.mock_table.query.call_args_list[0][1]['IndexName'], 'MaturityDateIndex')
+        self.assertEqual(self.mock_table.query.call_args_list[1][1]['ExclusiveStartKey'], {'k': 1})
+
     def test_delete_deposit(self):
         self.mock_table.delete_item.return_value = {'ResponseMetadata': {'HTTPStatusCode': 200}}
         success = self.handler.delete_deposit('dep-123')
