@@ -1,8 +1,4 @@
 import os
-import re
-import json
-import asyncio
-import tempfile
 import mimetypes
 import google.generativeai as genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -23,6 +19,8 @@ from bot_helpers import (
     parse_gemini_nl_response,
     build_nl_prompt,
     match_deposit_heuristically,
+    parse_gemini_deposit_list,
+    validate_extracted_deposit,
 )
 
 # Initialize Gemini
@@ -54,6 +52,19 @@ async def check_auth(update: Update) -> bool:
             await update.effective_message.reply_text("⛔ 您没有访问此机器人的权限 (Unauthorized access)。")
         return False
     return True
+
+def build_archive_confirmation(deposit: dict):
+    """Build the archive confirmation text + keyboard shared by button and AI flows."""
+    dep_id = deposit.get('deposit_id', '')
+    card = format_deposit_card(deposit)
+    keyboard = [
+        [
+            InlineKeyboardButton("✅ 确认归档/结清", callback_data=f"confirm_arch:{dep_id}"),
+            InlineKeyboardButton("❌ 取消", callback_data="cancel_action")
+        ]
+    ]
+    text = f"⚠️ 确认归档存单？\n\n{card}\n\n归档后将从有效列表中移除（历史记录仍保留）。"
+    return text, InlineKeyboardMarkup(keyboard)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
@@ -202,18 +213,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("❌ 未找到该存单记录。")
             return
 
-        card = format_deposit_card(deposit)
-        keyboard = [
-            [
-                InlineKeyboardButton("✅ 确认归档/结清", callback_data=f"confirm_arch:{dep_id}"),
-                InlineKeyboardButton("❌ 取消", callback_data="cancel_action")
-            ]
-        ]
-        await query.edit_message_text(
-            f"⚠️ *确认归档存单*？\n\n{card}\n\n归档后将从有效列表中移除（历史记录仍保留）。",
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown"
-        )
+        text, reply_markup = build_archive_confirmation(deposit)
+        await query.edit_message_text(text, reply_markup=reply_markup)
         return
 
     elif data.startswith("confirm_arch:"):
@@ -225,8 +226,17 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text("❌ 归档失败，请稍后重试。")
         return
 
+    elif data == "confirm_import":
+        pending = context.user_data.pop('pending_import', None)
+        if not pending:
+            await query.edit_message_text("⚠️ 没有待确认的录入记录（可能已过期或已处理），请重新发送存单。")
+            return
+        await query.edit_message_text(save_pending_import(pending))
+        return
+
     elif data == "cancel_action":
         context.user_data.pop('pending_edit', None)
+        context.user_data.pop('pending_import', None)
         await query.edit_message_text("⏹️ 已取消操作。")
         return
 
@@ -280,6 +290,12 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         updates = parsed.get("updates", {})
         reply_msg = parsed.get("message", "")
 
+        active_by_id = {d.get('deposit_id'): d for d in active_deposits}
+        if intent in ("update", "archive") and dep_id and dep_id not in active_by_id:
+            print(f"⚠️ Gemini returned unknown deposit_id: {dep_id}")
+            await update.message.reply_text("⚠️ 未找到 AI 指定的存单，请发送 /list 使用按键操作。")
+            return
+
         if intent == "update" and dep_id and updates:
             # Clean and validate updates
             validated_updates = {}
@@ -288,18 +304,19 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
                 if ok:
                     validated_updates[f] = val
 
-            if validated_updates:
-                db.update_deposit(dep_id, validated_updates)
+            if not validated_updates:
+                await update.message.reply_text(f"⚠️ 解析到了修改意图，但修改内容无效：{updates}")
+            elif db.update_deposit(dep_id, validated_updates):
                 updated_dep = db.get_deposit_by_id(dep_id)
                 card = format_deposit_card(updated_dep) if updated_dep else ""
                 msg = f"✅ {reply_msg or '修改成功！'}\n\n{card}"
-                await update.message.reply_text(msg, parse_mode="Markdown")
+                await update.message.reply_text(msg)
             else:
-                await update.message.reply_text(f"⚠️ 解析到了修改意图，但修改内容无效：{updates}")
+                await update.message.reply_text("❌ 修改失败，数据库未更新，请稍后重试或发送 /list 使用按键修改。")
 
         elif intent == "archive" and dep_id:
-            db.archive_deposit(dep_id)
-            await update.message.reply_text(f"✅ {reply_msg or '存单已归档结清！'}")
+            text, reply_markup = build_archive_confirmation(active_by_id[dep_id])
+            await update.message.reply_text(text, reply_markup=reply_markup)
 
         elif intent == "query" or not dep_id:
             matches = match_deposit_heuristically(user_text, active_deposits)
@@ -318,6 +335,56 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         print(f"Error handling natural language: {e}")
         await update.message.reply_text(f"❌ 处理指令时出错: {str(e)}\n您可以发送 /list 使用按键修改。")
 
+EXTRACTION_PROMPT = """
+Extract ALL fixed deposit records from this document. The document might be a table, a formal letter, a receipt, or any other format. Dynamically identify and extract all distinct fixed deposit placements you can find.
+
+Return ONLY a valid JSON ARRAY of objects matching the keys below. Do NOT include any comments (//), trailing commas, or markdown formatting.
+[
+  {
+    "bank_code": "MBB",
+    "account_full": "1234567890",
+    "principal": 50000.00,
+    "interest_rate": 3.85,
+    "maturity_date": "2024-12-31"
+  }
+]
+(Note: bank_code should be a 3-4 letter shortcode for the bank. principal and interest_rate should be numbers, not strings).
+"""
+
+def format_import_preview(valid_records: list, rejected: list) -> str:
+    """Build the preview text shown before AI-extracted records are saved."""
+    lines = [f"🔍 识别到 {len(valid_records)} 笔有效存单，请核对后确认录入：\n"]
+    for i, rec in enumerate(valid_records, start=1):
+        preview = {
+            'bank_code': rec['bank_code'],
+            'account_tail': db.mask_account(rec['account_full']),
+            'principal_amount': rec['principal'],
+            'interest_rate': rec['interest_rate'],
+            'maturity_date': rec['maturity_date'],
+        }
+        lines.append(format_deposit_card(preview, index=i))
+    if rejected:
+        lines.append(f"\n⚠️ 以下 {len(rejected)} 笔信息不完整，已跳过：")
+        for i, errors in enumerate(rejected, start=1):
+            lines.append(f"   {i}. {'；'.join(errors)}")
+    return "\n".join(lines)
+
+def save_pending_import(records: list) -> str:
+    """Save confirmed records one by one; report successes and failures."""
+    saved, failed = [], []
+    for rec in records:
+        try:
+            db.add_deposit(**rec)
+            saved.append(rec)
+        except Exception as e:
+            print(f"❌ Failed to save deposit {rec.get('bank_code')}: {e}")
+            failed.append(rec)
+    msg = f"✅ 已成功录入 {len(saved)} 笔存单。"
+    if failed:
+        names = "、".join(f"{r.get('bank_code')} {db.mask_account(r.get('account_full', ''))}" for r in failed)
+        msg += f"\n❌ {len(failed)} 笔录入失败：{names}，请重新发送。"
+    return msg
+
 async def process_document_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, file_obj, file_name: str, suffix: str):
     if not await check_auth(update):
         return
@@ -327,99 +394,41 @@ async def process_document_or_photo(update: Update, context: ContextTypes.DEFAUL
         return
 
     await update.message.reply_text("Processing your document... Please wait ⏳")
-    
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-        await file_obj.download_to_drive(temp_file.name)
-        temp_file_path = temp_file.name
 
     try:
-        with open(temp_file_path, "rb") as f:
-            file_data = f.read()
-        
-        mime_type = "application/pdf" if temp_file_path.endswith(".pdf") else "image/jpeg"
-        if suffix in [".png"]:
-            mime_type = "image/png"
-            
-        prompt = """
-        Extract ALL fixed deposit records from this document. The document might be a table, a formal letter, a receipt, or any other format. Dynamically identify and extract all distinct fixed deposit placements you can find.
-        
-        Return ONLY a valid JSON ARRAY of objects matching the keys below. Do NOT include any comments (//), trailing commas, or markdown formatting.
-        [
-          {
-            "bank_code": "MBB",
-            "account_full": "1234567890",
-            "principal": 50000.00,
-            "interest_rate": 3.85,
-            "maturity_date": "2024-12-31"
-          }
-        ]
-        (Note: bank_code should be a 3-4 letter shortcode for the bank. principal and interest_rate should be numbers, not strings).
-        """
-        
+        file_data = bytes(await file_obj.download_as_bytearray())
+        mime_type = {".pdf": "application/pdf", ".png": "image/png"}.get(suffix, "image/jpeg")
+
         response = model.generate_content([
             {"mime_type": mime_type, "data": file_data},
-            prompt
+            EXTRACTION_PROMPT
         ])
-        
-        os.remove(temp_file_path)
-        
-        raw_text = response.text.strip()
-        
-        if "```json" in raw_text:
-            raw_text = raw_text.split("```json")[1].split("```")[0].strip()
-        elif "```" in raw_text:
-            raw_text = raw_text.split("```")[1].strip()
-            
-        raw_text = re.sub(r',\s*\}', '}', raw_text)
-        raw_text = re.sub(r',\s*\]', ']', raw_text)
-            
-        start_idx = -1
-        for i, c in enumerate(raw_text):
-            if c in '{[':
-                start_idx = i
-                break
-                
-        if start_idx != -1:
-            decoder = json.JSONDecoder(strict=False)
-            try:
-                result, _ = decoder.raw_decode(raw_text[start_idx:])
-            except json.JSONDecodeError:
-                result = json.loads(raw_text[start_idx:], strict=False)
-        else:
-            result = json.loads(raw_text, strict=False)
-            
-        if isinstance(result, dict):
-            result = [result]
-        elif not isinstance(result, list):
-            result = []
-            
-        if not result:
-            await update.message.reply_text("❌ No fixed deposit records found in the document.")
+
+        valid_records, rejected = [], []
+        for item in parse_gemini_deposit_list(response.text):
+            ok, clean, errors = validate_extracted_deposit(item)
+            if ok:
+                valid_records.append(clean)
+            else:
+                rejected.append(errors)
+
+        if not valid_records:
+            detail = f"\n{len(rejected)} 笔记录信息不完整。" if rejected else ""
+            await update.message.reply_text(f"❌ 未识别到完整的定期存款记录，未录入任何数据。{detail}")
             return
-            
-        success_messages = []
-        for item in result:
-            db.add_deposit(
-                bank_code=item.get("bank_code", "UNK"),
-                account_full=item.get("account_full", "0000"),
-                principal=float(item.get("principal", 0.0)),
-                interest_rate=float(item.get("interest_rate", 0.0)),
-                maturity_date=item.get("maturity_date", "1970-01-01")
-            )
-            
-            account_tail = db.mask_account(item.get("account_full", ""))
-            success_messages.append(
-                f"🏦 Bank: {item.get('bank_code')}\n"
-                f"🔢 Account: {account_tail}\n"
-                f"💰 Principal: ${item.get('principal')}\n"
-                f"📈 Rate: {item.get('interest_rate')}%\n"
-                f"📅 Maturity: {item.get('maturity_date')}"
-            )
-            
-        msg = f"✅ Successfully added {len(result)} Fixed Deposit(s)!\n\n" + "\n\n".join(success_messages)
-        await update.message.reply_text(msg)
+
+        context.user_data['pending_import'] = valid_records
+        keyboard = [[
+            InlineKeyboardButton(f"✅ 确认录入 {len(valid_records)} 笔", callback_data="confirm_import"),
+            InlineKeyboardButton("❌ 取消", callback_data="cancel_action")
+        ]]
+        await update.message.reply_text(
+            format_import_preview(valid_records, rejected),
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
 
     except Exception as e:
+        print(f"❌ Failed to process document {file_name}: {e}")
         await update.message.reply_text(f"❌ Failed to process document. Error: {str(e)}")
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -441,6 +450,8 @@ def main():
     if not bot_token:
         print("BOT_TOKEN is not set. Telegram bot will not start.")
         return
+    if not (os.getenv("CHAT_ID") or "").strip():
+        print("⚠️ CHAT_ID is not set: the bot will reject every user until it is configured.")
 
     application = ApplicationBuilder().token(bot_token).build()
     

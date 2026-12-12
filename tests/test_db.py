@@ -20,6 +20,9 @@ class TestDynamoDBHandler(unittest.TestCase):
         mock_dynamodb.Table.return_value = self.mock_table
         self.handler = DynamoDBHandler()
         self.handler.table = self.mock_table
+        self.mock_client = MagicMock()
+        self.handler.dynamodb = MagicMock()
+        self.handler.dynamodb.meta.client = self.mock_client
 
     def test_mask_account(self):
         self.assertEqual(self.handler.mask_account("1234567890"), "****7890")
@@ -64,6 +67,17 @@ class TestDynamoDBHandler(unittest.TestCase):
         self.assertIn(':val_principal_amount', call_kwargs['ExpressionAttributeValues'])
         self.assertEqual(call_kwargs['ExpressionAttributeValues'][':val_principal_amount'], '60000.0')
 
+    def test_update_deposit_requires_existing_item(self):
+        # update_item 默认会 upsert，必须加条件防止凭空创建残缺记录
+        self.mock_table.update_item.return_value = {}
+        self.handler.update_deposit('dep-123', {'interest_rate': '4.10'})
+        call_kwargs = self.mock_table.update_item.call_args[1]
+        self.assertEqual(call_kwargs['ConditionExpression'], 'attribute_exists(deposit_id)')
+
+    def test_update_deposit_nonexistent_returns_false(self):
+        self.mock_table.update_item.side_effect = Exception("ConditionalCheckFailedException")
+        self.assertFalse(self.handler.update_deposit('ghost-id', {'interest_rate': '4.10'}))
+
     def test_update_deposit_empty_updates(self):
         success = self.handler.update_deposit('dep-123', {})
         self.assertFalse(success)
@@ -80,22 +94,40 @@ class TestDynamoDBHandler(unittest.TestCase):
         self.assertIn(':val_account_tail', call_kwargs['ExpressionAttributeValues'])
         self.assertEqual(call_kwargs['ExpressionAttributeValues'][':val_account_tail'], '****3210')
 
-    def test_archive_deposit(self):
+    def test_archive_deposit_is_atomic(self):
         sample_item = {
             'deposit_id': 'dep-123',
             'status': 'ACTIVE',
             'bank_code': 'MBB'
         }
         self.mock_table.get_item.return_value = {'Item': sample_item}
-        
+
         success = self.handler.archive_deposit('dep-123')
         self.assertTrue(success)
-        self.mock_table.delete_item.assert_called_once_with(
-            Key={'deposit_id': 'dep-123', 'status': 'ACTIVE'}
-        )
-        self.mock_table.put_item.assert_called_once()
-        put_item = self.mock_table.put_item.call_args[1]['Item']
-        self.assertEqual(put_item['status'], 'CLOSED')
+        # 删除旧记录和写入新记录必须在同一个事务里，不能分开调用
+        self.mock_table.delete_item.assert_not_called()
+        self.mock_table.put_item.assert_not_called()
+        self.mock_client.transact_write_items.assert_called_once()
+        items = self.mock_client.transact_write_items.call_args[1]['TransactItems']
+        self.assertEqual(len(items), 2)
+        delete_op = items[0]['Delete']
+        put_op = items[1]['Put']
+        self.assertEqual(delete_op['Key'], {'deposit_id': 'dep-123', 'status': 'ACTIVE'})
+        self.assertEqual(delete_op['TableName'], self.handler.table_name)
+        self.assertEqual(put_op['Item']['status'], 'CLOSED')
+        self.assertEqual(put_op['Item']['bank_code'], 'MBB')
+        # 原始记录不应被修改 (immutability)
+        self.assertEqual(sample_item['status'], 'ACTIVE')
+
+    def test_archive_deposit_transaction_failure_returns_false(self):
+        self.mock_table.get_item.return_value = {'Item': {'deposit_id': 'dep-123', 'status': 'ACTIVE'}}
+        self.mock_client.transact_write_items.side_effect = Exception("TransactionCanceledException")
+        self.assertFalse(self.handler.archive_deposit('dep-123'))
+
+    def test_archive_deposit_missing_returns_false(self):
+        self.mock_table.get_item.return_value = {}
+        self.assertFalse(self.handler.archive_deposit('ghost-id'))
+        self.mock_client.transact_write_items.assert_not_called()
 
     def test_delete_deposit(self):
         self.mock_table.delete_item.return_value = {'ResponseMetadata': {'HTTPStatusCode': 200}}

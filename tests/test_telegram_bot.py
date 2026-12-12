@@ -118,5 +118,176 @@ class TestTelegramBotHandlers(unittest.IsolatedAsyncioTestCase):
         query.edit_message_text.assert_called_once()
         self.assertIn("归档", query.edit_message_text.call_args[0][0])
 
+ACTIVE_DEPOSITS = [
+    {
+        'deposit_id': 'dep-1',
+        'bank_code': 'MBB',
+        'account_tail': '****1234',
+        'principal_amount': '50000.0',
+        'interest_rate': '3.85',
+        'maturity_date': '2026-12-31'
+    }
+]
+
+
+def make_text_update(text):
+    update = MagicMock()
+    update.effective_chat.id = 123456
+    update.message.text = text
+    update.message.reply_text = AsyncMock()
+    return update
+
+
+def make_callback_update(data):
+    update = MagicMock()
+    query = MagicMock()
+    update.callback_query = query
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    query.message.chat_id = 123456
+    query.data = data
+    return update, query
+
+
+def mock_model_returning(text):
+    model = MagicMock()
+    model.generate_content.return_value.text = text
+    return model
+
+
+class TestNaturalLanguageSafety(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.mock_db = MagicMock()
+        self.mock_db.get_all_active_deposits.return_value = ACTIVE_DEPOSITS
+        telegram_bot.db = self.mock_db
+
+    async def _send(self, text, model_reply):
+        update = make_text_update(text)
+        context = MagicMock()
+        context.user_data = {}
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}), \
+                patch.object(telegram_bot, "model", mock_model_returning(model_reply)):
+            await telegram_bot.handle_text_message(update, context)
+        return update
+
+    async def test_update_with_unknown_deposit_id_is_rejected(self):
+        reply = '{"intent": "update", "deposit_id": "hallucinated-id", "updates": {"interest_rate": "4.1"}, "message": "ok"}'
+        update = await self._send("改利率", reply)
+        self.mock_db.update_deposit.assert_not_called()
+        last_reply = update.message.reply_text.call_args[0][0]
+        self.assertIn("未找到", last_reply)
+
+    async def test_update_failure_is_reported(self):
+        self.mock_db.update_deposit.return_value = False
+        reply = '{"intent": "update", "deposit_id": "dep-1", "updates": {"interest_rate": "4.1"}, "message": "已修改"}'
+        update = await self._send("MBB 利率改成 4.1", reply)
+        self.mock_db.update_deposit.assert_called_once_with('dep-1', {'interest_rate': '4.1'})
+        last_reply = update.message.reply_text.call_args[0][0]
+        self.assertIn("失败", last_reply)
+        self.assertNotIn("✅", last_reply)
+
+    async def test_archive_requires_confirmation(self):
+        reply = '{"intent": "archive", "deposit_id": "dep-1", "message": "归档"}'
+        update = await self._send("MBB 结清了", reply)
+        self.mock_db.archive_deposit.assert_not_called()
+        last_call = update.message.reply_text.call_args
+        self.assertIn("确认", last_call[0][0])
+        self.assertIn("reply_markup", last_call[1])
+        telegram_bot.InlineKeyboardButton.assert_any_call(
+            "✅ 确认归档/结清", callback_data="confirm_arch:dep-1"
+        )
+
+    async def test_archive_with_unknown_deposit_id_is_rejected(self):
+        reply = '{"intent": "archive", "deposit_id": "ghost", "message": "归档"}'
+        update = await self._send("归档", reply)
+        self.mock_db.archive_deposit.assert_not_called()
+        self.assertIn("未找到", update.message.reply_text.call_args[0][0])
+
+
+class TestDocumentImportPreview(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.mock_db = MagicMock()
+        self.mock_db.mask_account.side_effect = lambda a: "****" + a[-4:]
+        telegram_bot.db = self.mock_db
+
+    async def test_extraction_shows_preview_without_saving(self):
+        extracted = (
+            '[{"bank_code": "MBB", "account_full": "1234567890", "principal": 50000, '
+            '"interest_rate": 3.85, "maturity_date": "2026-12-31"},'
+            ' {"bank_code": "PBB", "principal": 1000}]'
+        )
+        update = make_text_update("")
+        context = MagicMock()
+        context.user_data = {}
+        file_obj = MagicMock()
+        file_obj.download_as_bytearray = AsyncMock(return_value=bytearray(b"img"))
+
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}), \
+                patch.object(telegram_bot, "model", mock_model_returning(extracted)):
+            await telegram_bot.process_document_or_photo(update, context, file_obj, "x", ".jpg")
+
+        self.mock_db.add_deposit.assert_not_called()
+        pending = context.user_data['pending_import']
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]['bank_code'], 'MBB')
+        last_call = update.message.reply_text.call_args
+        self.assertIn("reply_markup", last_call[1])
+        # 预览里不能出现完整账号
+        self.assertNotIn("1234567890", last_call[0][0])
+        # 无效记录要告诉用户被跳过
+        self.assertIn("跳过", last_call[0][0])
+
+    async def test_extraction_with_no_valid_records_saves_nothing(self):
+        update = make_text_update("")
+        context = MagicMock()
+        context.user_data = {}
+        file_obj = MagicMock()
+        file_obj.download_as_bytearray = AsyncMock(return_value=bytearray(b"img"))
+
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}), \
+                patch.object(telegram_bot, "model", mock_model_returning('[{"bank_code": "MBB"}]')):
+            await telegram_bot.process_document_or_photo(update, context, file_obj, "x", ".jpg")
+
+        self.mock_db.add_deposit.assert_not_called()
+        self.assertNotIn('pending_import', context.user_data)
+
+    async def test_confirm_import_saves_pending_records(self):
+        update, query = make_callback_update("confirm_import")
+        context = MagicMock()
+        record = {
+            "bank_code": "MBB", "account_full": "1234567890", "principal": 50000.0,
+            "interest_rate": 3.85, "maturity_date": "2026-12-31",
+        }
+        context.user_data = {'pending_import': [record, dict(record, bank_code="PBB")]}
+        self.mock_db.add_deposit.side_effect = ["id-1", Exception("boom")]
+
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}):
+            await telegram_bot.handle_callback_query(update, context)
+
+        self.assertEqual(self.mock_db.add_deposit.call_count, 2)
+        self.mock_db.add_deposit.assert_any_call(**record)
+        self.assertNotIn('pending_import', context.user_data)
+        text = query.edit_message_text.call_args[0][0]
+        self.assertIn("1", text)
+        self.assertIn("失败", text)
+
+    async def test_confirm_import_without_pending_does_nothing(self):
+        update, query = make_callback_update("confirm_import")
+        context = MagicMock()
+        context.user_data = {}
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}):
+            await telegram_bot.handle_callback_query(update, context)
+        self.mock_db.add_deposit.assert_not_called()
+        self.assertIn("过期", query.edit_message_text.call_args[0][0])
+
+    async def test_cancel_clears_pending_import(self):
+        update, query = make_callback_update("cancel_action")
+        context = MagicMock()
+        context.user_data = {'pending_import': [{}]}
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}):
+            await telegram_bot.handle_callback_query(update, context)
+        self.assertNotIn('pending_import', context.user_data)
+
+
 if __name__ == '__main__':
     unittest.main()

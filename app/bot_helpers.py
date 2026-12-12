@@ -3,13 +3,18 @@ import json
 from datetime import datetime
 from typing import Optional, Tuple, Dict, Any, List
 
+MIN_ACCOUNT_DIGITS = 4
+
 def is_authorized(chat_id: Any, allowed_chat_id: Optional[Any]) -> bool:
-    """Check if the user's chat_id matches the configured allowed chat ID."""
+    """Check if the user's chat_id matches the configured allowed chat ID.
+
+    Fails closed: if no CHAT_ID is configured, nobody is authorized.
+    """
     if allowed_chat_id is None:
-        return True
+        return False
     allowed_str = str(allowed_chat_id).strip()
     if not allowed_str:
-        return True
+        return False
     return str(chat_id).strip() == allowed_str
 
 def format_deposit_card(deposit: Dict[str, Any], index: Optional[int] = None) -> str:
@@ -94,8 +99,8 @@ def validate_field_update(field: str, value_str: str) -> Tuple[bool, Any, str]:
 
     return False, None, f"未知字段: {field}"
 
-def parse_gemini_nl_response(raw_text: str) -> Dict[str, Any]:
-    """Parse JSON output from Gemini NL prompt."""
+def _decode_gemini_json(raw_text: str) -> Any:
+    """Best-effort decode of a JSON value from Gemini output. Returns None on failure."""
     text = raw_text.strip()
     if "```json" in text:
         text = text.split("```json")[1].split("```")[0].strip()
@@ -106,29 +111,72 @@ def parse_gemini_nl_response(raw_text: str) -> Dict[str, Any]:
     text = re.sub(r',\s*\}', '}', text)
     text = re.sub(r',\s*\]', ']', text)
 
-    start_idx = -1
-    for i, c in enumerate(text):
-        if c in '{[':
-            start_idx = i
-            break
-
+    start_idx = next((i for i, c in enumerate(text) if c in '{['), -1)
     if start_idx != -1:
         try:
-            decoder = json.JSONDecoder(strict=False)
-            result, _ = decoder.raw_decode(text[start_idx:])
-            if isinstance(result, dict):
-                return result
-        except Exception:
+            result, _ = json.JSONDecoder(strict=False).raw_decode(text[start_idx:])
+            return result
+        except ValueError:
             pass
 
     try:
-        data = json.loads(text, strict=False)
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        pass
+        return json.loads(text, strict=False)
+    except ValueError:
+        return None
 
+def parse_gemini_nl_response(raw_text: str) -> Dict[str, Any]:
+    """Parse JSON output from Gemini NL prompt."""
+    data = _decode_gemini_json(raw_text)
+    if isinstance(data, dict):
+        return data
     return {"intent": "unknown", "message": "无法解析指令。"}
+
+def parse_gemini_deposit_list(raw_text: str) -> List[Any]:
+    """Parse Gemini's document-extraction output into a list of raw records."""
+    data = _decode_gemini_json(raw_text)
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list):
+        return data
+    return []
+
+def validate_extracted_deposit(item: Any) -> Tuple[bool, Optional[Dict[str, Any]], List[str]]:
+    """
+    Validate one AI-extracted deposit record. Missing or invalid fields are
+    reported as errors, never replaced with placeholder defaults.
+    Returns (is_valid, clean_record, errors).
+    """
+    if not isinstance(item, dict):
+        return False, None, ["记录格式无效"]
+
+    errors = []
+    clean = {}
+    field_map = (
+        ("bank_code", "bank_code", "银行代码"),
+        ("principal", "principal_amount", "本金"),
+        ("interest_rate", "interest_rate", "利率"),
+        ("maturity_date", "maturity_date", "到期日"),
+    )
+    for key, validator_field, label in field_map:
+        raw = item.get(key)
+        if raw is None or str(raw).strip() == "":
+            errors.append(f"缺少{label}")
+            continue
+        ok, value, _ = validate_field_update(validator_field, str(raw))
+        if not ok:
+            errors.append(f"{label}无效: {raw}")
+            continue
+        clean[key] = float(value) if key in ("principal", "interest_rate") else value
+
+    account_digits = re.sub(r'\D', '', str(item.get("account_full") or ""))
+    if len(account_digits) < MIN_ACCOUNT_DIGITS:
+        errors.append("缺少账号或账号少于 4 位数字")
+    else:
+        clean["account_full"] = account_digits
+
+    if errors:
+        return False, None, errors
+    return True, clean, []
 
 def match_deposit_heuristically(query: str, deposits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Heuristic matcher for finding deposits based on text query."""
