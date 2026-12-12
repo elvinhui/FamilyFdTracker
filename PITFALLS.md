@@ -43,3 +43,24 @@ Repo-specific mistakes and their fixes. Read before changing code here.
 - **Root cause:** Gemini output went straight to `add_deposit` with `.get(..., default)` and no validation.
 - **Fix:** `validate_extracted_deposit` rejects incomplete records. `process_document_or_photo` shows a preview and stores `pending_import`, and nothing is saved until `confirm_import`. The temp file is gone (download straight to bytes). Tests: `tests/test_bot_helpers.py::test_validate_extracted_deposit_*`, `tests/test_telegram_bot.py::TestDocumentImportPreview`.
 - **Prevention:** Never substitute defaults for missing financial data. AI-extracted records need validation plus user confirmation before they are written.
+
+## Reminders fired at the wrong hour and could be lost
+
+- **Symptom:** The "09:00" reminder fired at 17:00 MYT. Deposits were only announced on exactly day 0, 3 or 7, so container downtime or an overdue deposit meant no reminder at all.
+- **Root cause:** The image had no `TZ`/tzdata, so it ran on UTC. Matching used exact date equality, and nothing ran at startup.
+- **Fix:** The Dockerfile installs `tzdata`, compose sets `TZ` (default `Asia/Kuala_Lumpur`). `main.check_maturing_deposits` sends one digest of every ACTIVE deposit with `maturity_date <= today + REMINDER_WINDOW_DAYS` (overdue included) via `DynamoDBHandler.get_active_deposits_maturing_by`, and also runs once at startup. Tests: `tests/test_main.py`, `tests/test_notifier.py::TestBuildDigest`.
+- **Prevention:** Time-based jobs need an explicit timezone. Reminder queries use ranges (`<=`), never exact-date matches, so missed runs catch up.
+
+## One failed check silently killed all future reminders
+
+- **Symptom:** After a DynamoDB or Telegram error, no more reminders were sent while the container stayed "up".
+- **Root cause:** An exception in the job propagated out of `schedule.run_pending()` and ended `main.py`. `run.sh` started it in the background with no supervision.
+- **Fix:** `main.safe_check_maturing_deposits` catches and logs. `run.sh` was replaced by separate compose services (`dashboard`, `bot`, `scheduler`), each with `restart: unless-stopped`. Test: `tests/test_main.py::test_safe_check_swallows_exceptions`.
+- **Prevention:** Scheduled jobs catch, log and continue. One container runs one process, so Docker can see and restart crashes.
+
+## Telegram alerts failed on special characters and HTTP 200 was trusted
+
+- **Symptom:** An alert could fail with "can't parse entities", and an `ok: false` response was not detected.
+- **Root cause:** Values were sent unescaped with `parse_mode=Markdown`, and only the HTTP status was checked.
+- **Fix:** `notifier.build_digest` uses HTML with `html.escape` on every field. `send_telegram_alert` checks the `ok` field in the response body and sets a timeout. Tests: `tests/test_notifier.py`.
+- **Prevention:** Escape all interpolated values for the chosen parse mode, and validate the API's response body, not just the status code.

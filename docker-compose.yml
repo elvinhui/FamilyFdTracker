@@ -1,18 +1,33 @@
-version: '3.8'
+# 三个进程拆成独立服务，共用同一个镜像；任一进程崩溃都会被 Docker 单独重启
+x-app: &app
+  build: ./app
+  image: family-fd-tracker:latest
+  restart: unless-stopped
+  env_file:
+    - .env
+  environment:
+    - PYTHONUNBUFFERED=1
+    - TZ=${TZ:-Asia/Kuala_Lumpur}
+  networks:
+    - secure_net
 
 services:
-  app:
-    build: ./app
-    container_name: fd_automation_engine
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      - PYTHONUNBUFFERED=1
-    # 不对外暴露 8501：只允许经由 Caddy (basic_auth) 访问，Caddy 在 secure_net 内部访问 app:8501
+  dashboard:
+    <<: *app
+    container_name: fd_dashboard
+    # 不对外暴露 8501：只允许经由 Caddy (basic_auth) 访问，Caddy 在 secure_net 内部访问 dashboard:8501
     # 本地调试需要直连时：docker compose run --service-ports 或临时加 ports
-    networks:
-      - secure_net
+    command: ["streamlit", "run", "dashboard.py", "--server.port", "8501", "--server.address", "0.0.0.0"]
+
+  bot:
+    <<: *app
+    container_name: fd_telegram_bot
+    command: ["python", "telegram_bot.py"]
+
+  scheduler:
+    <<: *app
+    container_name: fd_scheduler
+    command: ["python", "main.py"]
 
   caddy:
     image: caddy:alpine
@@ -27,6 +42,8 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile
       - caddy_data:/data
       - caddy_config:/config
+    depends_on:
+      - dashboard
     networks:
       - secure_net
 

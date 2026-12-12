@@ -1,53 +1,60 @@
-import schedule
+import os
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+
+import schedule
+
 from db import DynamoDBHandler
-from notifier import Notifier
-from analytics import AnalyticsEngine
+from notifier import Notifier, build_digest
+
+REMINDER_WINDOW_DAYS = int(os.environ.get("REMINDER_WINDOW_DAYS", "7"))
+REMINDER_TIME = os.environ.get("REMINDER_TIME", "09:00")
+SCHEDULER_POLL_SECONDS = 60
 
 db = DynamoDBHandler()
 notifier = Notifier()
-engine = AnalyticsEngine()
 
-def check_maturing_deposits():
-    print(f"[{datetime.now()}] Running daily check for maturing deposits...")
-    
-    today = datetime.now().date()
-    target_dates = {
-        0: today,
-        3: today + timedelta(days=3),
-        7: today + timedelta(days=7)
-    }
 
-    for days_left, target_date in target_dates.items():
-        date_str = target_date.strftime("%Y-%m-%d")
-        maturing_items = db.get_deposits_by_maturity_date(date_str)
-        
-        if maturing_items:
-            print(f"Found {len(maturing_items)} deposits maturing in {days_left} days ({date_str})")
-            
-            for item in maturing_items:
-                msg = notifier.format_message(
-                    bank_code=item.get('bank_code', 'Unknown'),
-                    account_tail=item.get('account_tail', '****'),
-                    interest_rate=item.get('interest_rate', '0.0'),
-                    days_left=days_left
-                )
-                notifier.send_telegram_alert(msg)
-                time.sleep(1) # Small delay to avoid hitting rate limits
+def check_maturing_deposits(today: date = None) -> bool:
+    """
+    Send one digest covering every ACTIVE deposit that is overdue or matures
+    within REMINDER_WINDOW_DAYS. Overdue deposits keep showing up daily until
+    they are renewed or archived, so a missed run never loses a reminder.
+    """
+    today = today or datetime.now().date()
+    window_end = (today + timedelta(days=REMINDER_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    print(f"🔍 [{datetime.now()}] Checking deposits maturing on or before {window_end}...")
+
+    due = db.get_active_deposits_maturing_by(window_end)
+    message = build_digest(due, today)
+    if message is None:
+        print("✅ No deposits due. Nothing to send.")
+        return True
+
+    print(f"📬 {len(due)} deposit(s) due, sending digest.")
+    return notifier.send_telegram_alert(message)
+
+
+def safe_check_maturing_deposits() -> bool:
+    """Run the check but never let an exception kill the scheduler loop."""
+    try:
+        return check_maturing_deposits()
+    except Exception as e:
+        print(f"❌ Maturity check failed, will retry at next schedule: {e}")
+        return False
+
 
 def run_scheduler():
-    # Schedule the check to run every day at 09:00 AM
-    schedule.every().day.at("09:00").do(check_maturing_deposits)
-    
-    print("Scheduler started. Waiting for jobs...")
-    
-    # For testing purposes, uncomment the line below to run it immediately on startup
-    # check_maturing_deposits()
-    
+    schedule.every().day.at(REMINDER_TIME).do(safe_check_maturing_deposits)
+    print(f"🚀 Scheduler started (daily at {REMINDER_TIME}, TZ={os.environ.get('TZ', 'system default')}).")
+
+    # Run once at startup so downtime at the scheduled time never skips a day
+    safe_check_maturing_deposits()
+
     while True:
         schedule.run_pending()
-        time.sleep(60) # Wait a minute before checking schedule again
+        time.sleep(SCHEDULER_POLL_SECONDS)
+
 
 if __name__ == "__main__":
     run_scheduler()
