@@ -1,4 +1,6 @@
 import os
+import html
+import asyncio
 import mimetypes
 import google.generativeai as genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -34,14 +36,34 @@ if gemini_api_key:
         "max_output_tokens": 8192,
         "response_mime_type": "application/json",
     }
-    try:
-        model = genai.GenerativeModel(model_name="gemini-2.5-flash", generation_config=generation_config)
-    except Exception:
-        model = genai.GenerativeModel(model_name="gemini-1.5-flash", generation_config=generation_config)
+    model = genai.GenerativeModel(
+        model_name=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+        generation_config=generation_config,
+    )
 else:
     model = None
 
 db = DynamoDBHandler()
+HTML = "HTML"
+
+async def run_blocking(func, *args, **kwargs):
+    """Run a blocking call (boto3 / Gemini) in a worker thread so the bot's event loop stays responsive."""
+    return await asyncio.to_thread(func, *args, **kwargs)
+
+def build_deposit_list_keyboard(deposits: list) -> list:
+    """One [edit, archive] row per deposit plus a refresh row."""
+    keyboard = []
+    for i, dep in enumerate(deposits):
+        dep_id = dep.get('deposit_id', '')
+        bank = dep.get('bank_code', 'FD')
+        tail = dep.get('account_tail', '')[-4:]
+        label = f"#{i+1} {bank}" + (f" ({tail})" if tail else "")
+        keyboard.append([
+            InlineKeyboardButton(f"✏️ 修改 {label}", callback_data=f"edit:{dep_id}"),
+            InlineKeyboardButton(f"🗑️ 归档 {label}", callback_data=f"arch:{dep_id}")
+        ])
+    keyboard.append([InlineKeyboardButton("🔄 刷新列表", callback_data="refresh_list")])
+    return keyboard
 
 async def check_auth(update: Update) -> bool:
     """Validate that the incoming update is from the authorized user/chat."""
@@ -70,55 +92,43 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
     await update.message.reply_text(
-        "🏦 *欢迎使用家庭定期存款管理机器人 (Family FD Tracker)*\n\n"
+        "🏦 <b>欢迎使用家庭定期存款管理机器人 (Family FD Tracker)</b>\n\n"
         "您可以随时进行以下操作：\n"
-        "📸 *新增存单*：直接发送存单照片或 PDF 文件，AI 会自动识别并录入。\n"
-        "📋 *按键查看/修改*：发送 /list 或 /manage，查看所有存单并点击按键进行修改或归档。\n"
-        "💬 *AI 自然语言修改*：直接发文字指令，例如：\n"
-        "   • _“把刚才 MBB 的金额改成 60,000”_\n"
-        "   • _“把 PBB 尾号 5678 的利率改成 4.05%”_\n"
-        "   • _“MBB 1234 已经结清了，帮我归档”_\n"
-        "❓ *查看帮助*：发送 /help",
-        parse_mode="Markdown"
+        "📸 <b>新增存单</b>：直接发送存单照片或 PDF 文件，AI 识别后预览，确认后录入。\n"
+        "📋 <b>按键查看/修改</b>：发送 /list 或 /manage，查看所有存单并点击按键进行修改或归档。\n"
+        "💬 <b>AI 自然语言修改</b>：直接发文字指令，例如：\n"
+        "   • <i>“把刚才 MBB 的金额改成 60,000”</i>\n"
+        "   • <i>“把 PBB 尾号 5678 的利率改成 4.05%”</i>\n"
+        "   • <i>“MBB 1234 已经结清了，帮我归档”</i>\n"
+        "❓ <b>查看帮助</b>：发送 /help",
+        parse_mode=HTML
     )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
     await update.message.reply_text(
-        "📖 *使用指南 (Help Guide)*:\n\n"
-        "1️⃣ *发送照片或 PDF*：自动识别银行代码、金额、利率、到期日并录入系统。\n"
-        "2️⃣ */list 或 /manage*：列出当前有效存单，每张存单附带 `[✏️ 修改]` 和 `[🗑️ 归档]` 按钮。\n"
-        "3️⃣ *自然语言修改*：直接发送文字给机器人，例如：\n"
-        "   - _“把 MBB 的金额改成 55000”_\n"
-        "   - _“把 2025-12-31 到期的那笔年利率改成 4.1%”_\n"
-        "   - _“把 PBB 存单结清归档”_\n"
-        "4️⃣ */cancel*：取消当前正在进行的按键修改操作。",
-        parse_mode="Markdown"
+        "📖 <b>使用指南 (Help Guide)</b>:\n\n"
+        "1️⃣ <b>发送照片或 PDF</b>：自动识别银行代码、金额、利率、到期日，预览确认后录入系统。\n"
+        "2️⃣ <b>/list 或 /manage</b>：列出当前有效存单，每张存单附带 <code>[✏️ 修改]</code> 和 <code>[🗑️ 归档]</code> 按钮。\n"
+        "3️⃣ <b>自然语言修改</b>：直接发送文字给机器人，例如：\n"
+        "   - <i>“把 MBB 的金额改成 55000”</i>\n"
+        "   - <i>“把 2025-12-31 到期的那笔年利率改成 4.1%”</i>\n"
+        "   - <i>“把 PBB 存单结清归档”</i>\n"
+        "4️⃣ <b>/cancel</b>：取消当前正在进行的按键修改操作。",
+        parse_mode=HTML
     )
 
 async def list_deposits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
-    deposits = db.get_all_active_deposits()
+    deposits = await run_blocking(db.get_all_active_deposits)
     if not deposits:
         await update.message.reply_text("ℹ️ 当前没有生效的存单记录 (No active deposits)。")
         return
 
-    text = format_deposit_list(deposits)
-    keyboard = []
-    for i, dep in enumerate(deposits):
-        dep_id = dep.get('deposit_id', '')
-        bank = dep.get('bank_code', 'FD')
-        tail = dep.get('account_tail', '')[-4:]
-        label = f"#{i+1} {bank}" + (f" ({tail})" if tail else "")
-        keyboard.append([
-            InlineKeyboardButton(f"✏️ 修改 {label}", callback_data=f"edit:{dep_id}"),
-            InlineKeyboardButton(f"🗑️ 归档 {label}", callback_data=f"arch:{dep_id}")
-        ])
-    keyboard.append([InlineKeyboardButton("🔄 刷新列表", callback_data="refresh_list")])
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    reply_markup = InlineKeyboardMarkup(build_deposit_list_keyboard(deposits))
+    await update.message.reply_text(format_deposit_list(deposits), reply_markup=reply_markup, parse_mode=HTML)
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
@@ -137,31 +147,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     data = query.data
 
     if data == "refresh_list":
-        deposits = db.get_all_active_deposits()
-        text = format_deposit_list(deposits)
-        keyboard = []
-        for i, dep in enumerate(deposits):
-            dep_id = dep.get('deposit_id', '')
-            bank = dep.get('bank_code', 'FD')
-            tail = dep.get('account_tail', '')[-4:]
-            label = f"#{i+1} {bank}" + (f" ({tail})" if tail else "")
-            keyboard.append([
-                InlineKeyboardButton(f"✏️ 修改 {label}", callback_data=f"edit:{dep_id}"),
-                InlineKeyboardButton(f"🗑️ 归档 {label}", callback_data=f"arch:{dep_id}")
-            ])
-        keyboard.append([InlineKeyboardButton("🔄 刷新列表", callback_data="refresh_list")])
-        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        deposits = await run_blocking(db.get_all_active_deposits)
+        reply_markup = InlineKeyboardMarkup(build_deposit_list_keyboard(deposits))
+        await query.edit_message_text(format_deposit_list(deposits), reply_markup=reply_markup, parse_mode=HTML)
         return
 
     elif data.startswith("edit:"):
         dep_id = data.split(":", 1)[1]
-        deposit = db.get_deposit_by_id(dep_id)
+        deposit = await run_blocking(db.get_deposit_by_id, dep_id)
         if not deposit:
             await query.edit_message_text("❌ 未找到该存单记录，可能已被删除或归档。")
             return
 
         card = format_deposit_card(deposit)
-        msg = f"✏️ *正在修改存单*:\n\n{card}\n\n请选择要修改的具体项目："
+        msg = f"✏️ <b>正在修改存单</b>:\n\n{card}\n\n请选择要修改的具体项目："
         keyboard = [
             [
                 InlineKeyboardButton("💰 本金金额", callback_data=f"fld:{dep_id}:principal_amount"),
@@ -176,12 +175,12 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 InlineKeyboardButton("❌ 取消操作", callback_data="cancel_action")
             ]
         ]
-        await query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        await query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=HTML)
         return
 
     elif data.startswith("fld:"):
         _, dep_id, field = data.split(":", 2)
-        deposit = db.get_deposit_by_id(dep_id)
+        deposit = await run_blocking(db.get_deposit_by_id, dep_id)
         if not deposit:
             await query.edit_message_text("❌ 未找到该存单记录。")
             return
@@ -200,26 +199,26 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         }
         keyboard = [[InlineKeyboardButton("❌ 取消修改", callback_data="cancel_action")]]
         await query.message.reply_text(
-            f"✍️ 请直接在对话框回复新的 *{field_desc}*：",
+            f"✍️ 请直接在对话框回复新的 <b>{html.escape(field_desc)}</b>：",
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown"
+            parse_mode=HTML
         )
         return
 
     elif data.startswith("arch:"):
         dep_id = data.split(":", 1)[1]
-        deposit = db.get_deposit_by_id(dep_id)
+        deposit = await run_blocking(db.get_deposit_by_id, dep_id)
         if not deposit:
             await query.edit_message_text("❌ 未找到该存单记录。")
             return
 
         text, reply_markup = build_archive_confirmation(deposit)
-        await query.edit_message_text(text, reply_markup=reply_markup)
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=HTML)
         return
 
     elif data.startswith("confirm_arch:"):
         dep_id = data.split(":", 1)[1]
-        success = db.archive_deposit(dep_id)
+        success = await run_blocking(db.archive_deposit, dep_id)
         if success:
             await query.edit_message_text("✅ 存单已成功归档并标记为已结清！(Archived successfully)")
         else:
@@ -231,7 +230,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if not pending:
             await query.edit_message_text("⚠️ 没有待确认的录入记录（可能已过期或已处理），请重新发送存单。")
             return
-        await query.edit_message_text(save_pending_import(pending))
+        await query.edit_message_text(await run_blocking(save_pending_import, pending))
         return
 
     elif data == "cancel_action":
@@ -257,18 +256,18 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
 
         # Apply update
-        success = db.update_deposit(dep_id, {field: parsed_val})
+        success = await run_blocking(db.update_deposit, dep_id, {field: parsed_val})
         context.user_data.pop('pending_edit', None)
         if success:
-            updated = db.get_deposit_by_id(dep_id)
+            updated = await run_blocking(db.get_deposit_by_id, dep_id)
             card = format_deposit_card(updated) if updated else ""
-            await update.message.reply_text(f"✅ *修改成功！*\n\n{card}", parse_mode="Markdown")
+            await update.message.reply_text(f"✅ <b>修改成功！</b>\n\n{card}", parse_mode=HTML)
         else:
             await update.message.reply_text("❌ 更新数据库时出错，请重试。")
         return
 
     # Case B: Natural Language handling via Gemini
-    active_deposits = db.get_all_active_deposits()
+    active_deposits = await run_blocking(db.get_all_active_deposits)
     if not active_deposits:
         await update.message.reply_text(
             "ℹ️ 当前没有生效的存单记录。\n您可以发送存单照片/PDF进行添加，或发送 /help 查看说明。"
@@ -283,12 +282,12 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     try:
         prompt = build_nl_prompt(user_text, active_deposits)
-        response = model.generate_content(prompt)
+        response = await run_blocking(model.generate_content, prompt)
         parsed = parse_gemini_nl_response(response.text)
         intent = parsed.get("intent")
         dep_id = parsed.get("deposit_id")
         updates = parsed.get("updates", {})
-        reply_msg = parsed.get("message", "")
+        reply_msg = html.escape(str(parsed.get("message") or ""))
 
         active_by_id = {d.get('deposit_id'): d for d in active_deposits}
         if intent in ("update", "archive") and dep_id and dep_id not in active_by_id:
@@ -305,35 +304,40 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
                     validated_updates[f] = val
 
             if not validated_updates:
-                await update.message.reply_text(f"⚠️ 解析到了修改意图，但修改内容无效：{updates}")
-            elif db.update_deposit(dep_id, validated_updates):
-                updated_dep = db.get_deposit_by_id(dep_id)
+                await update.message.reply_text("⚠️ 解析到了修改意图，但修改内容无效，请换个说法或发送 /list 使用按键修改。")
+            elif await run_blocking(db.update_deposit, dep_id, validated_updates):
+                updated_dep = await run_blocking(db.get_deposit_by_id, dep_id)
                 card = format_deposit_card(updated_dep) if updated_dep else ""
                 msg = f"✅ {reply_msg or '修改成功！'}\n\n{card}"
-                await update.message.reply_text(msg)
+                await update.message.reply_text(msg, parse_mode=HTML)
             else:
                 await update.message.reply_text("❌ 修改失败，数据库未更新，请稍后重试或发送 /list 使用按键修改。")
 
         elif intent == "archive" and dep_id:
             text, reply_markup = build_archive_confirmation(active_by_id[dep_id])
-            await update.message.reply_text(text, reply_markup=reply_markup)
+            await update.message.reply_text(text, reply_markup=reply_markup, parse_mode=HTML)
 
         elif intent == "query" or not dep_id:
             matches = match_deposit_heuristically(user_text, active_deposits)
             if len(matches) > 1 and not dep_id:
                 cards = [format_deposit_card(d, index=i+1) for i, d in enumerate(matches)]
                 await update.message.reply_text(
-                    f"🔍 找到多张可能匹配的存单：\n\n" + "\n\n".join(cards) + "\n\n建议发送 /list 使用按键进行精确修改。"
+                    "🔍 找到多张可能匹配的存单：\n\n" + "\n\n".join(cards) + "\n\n建议发送 /list 使用按键进行精确修改。",
+                    parse_mode=HTML
                 )
             else:
-                await update.message.reply_text(reply_msg or "未能明确匹配具体的存单，您可以发送 /list 使用按键操作。")
+                await update.message.reply_text(
+                    reply_msg or "未能明确匹配具体的存单，您可以发送 /list 使用按键操作。", parse_mode=HTML
+                )
 
         else:
-            await update.message.reply_text(reply_msg or "未能理解您的指令，您可以发送 /list 查看存单列表并使用按键修改。")
+            await update.message.reply_text(
+                reply_msg or "未能理解您的指令，您可以发送 /list 查看存单列表并使用按键修改。", parse_mode=HTML
+            )
 
     except Exception as e:
-        print(f"Error handling natural language: {e}")
-        await update.message.reply_text(f"❌ 处理指令时出错: {str(e)}\n您可以发送 /list 使用按键修改。")
+        print(f"❌ Error handling natural language: {e}")
+        await update.message.reply_text("❌ 处理指令时出错，请稍后重试。\n您可以发送 /list 使用按键修改。")
 
 EXTRACTION_PROMPT = """
 Extract ALL fixed deposit records from this document. The document might be a table, a formal letter, a receipt, or any other format. Dynamically identify and extract all distinct fixed deposit placements you can find.
@@ -366,7 +370,7 @@ def format_import_preview(valid_records: list, rejected: list) -> str:
     if rejected:
         lines.append(f"\n⚠️ 以下 {len(rejected)} 笔信息不完整，已跳过：")
         for i, errors in enumerate(rejected, start=1):
-            lines.append(f"   {i}. {'；'.join(errors)}")
+            lines.append(f"   {i}. {html.escape('；'.join(errors))}")
     return "\n".join(lines)
 
 def save_pending_import(records: list) -> str:
@@ -399,7 +403,7 @@ async def process_document_or_photo(update: Update, context: ContextTypes.DEFAUL
         file_data = bytes(await file_obj.download_as_bytearray())
         mime_type = {".pdf": "application/pdf", ".png": "image/png"}.get(suffix, "image/jpeg")
 
-        response = model.generate_content([
+        response = await run_blocking(model.generate_content, [
             {"mime_type": mime_type, "data": file_data},
             EXTRACTION_PROMPT
         ])
@@ -424,12 +428,13 @@ async def process_document_or_photo(update: Update, context: ContextTypes.DEFAUL
         ]]
         await update.message.reply_text(
             format_import_preview(valid_records, rejected),
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode=HTML
         )
 
     except Exception as e:
         print(f"❌ Failed to process document {file_name}: {e}")
-        await update.message.reply_text(f"❌ Failed to process document. Error: {str(e)}")
+        await update.message.reply_text("❌ 存单识别失败，请稍后重试或换一张更清晰的图片。")
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     photo_file = await update.message.photo[-1].get_file()

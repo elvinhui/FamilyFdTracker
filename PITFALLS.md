@@ -64,3 +64,24 @@ Repo-specific mistakes and their fixes. Read before changing code here.
 - **Root cause:** Values were sent unescaped with `parse_mode=Markdown`, and only the HTTP status was checked.
 - **Fix:** `notifier.build_digest` uses HTML with `html.escape` on every field. `send_telegram_alert` checks the `ok` field in the response body and sets a timeout. Tests: `tests/test_notifier.py`.
 - **Prevention:** Escape all interpolated values for the chosen parse mode, and validate the API's response body, not just the status code.
+
+## Bot froze while Gemini or DynamoDB was working
+
+- **Symptom:** The bot stopped responding to every message, including buttons and `/cancel`, while one photo or text command was being processed.
+- **Root cause:** The sync `model.generate_content` and boto3 calls ran directly inside async handlers and blocked the event loop.
+- **Fix:** `telegram_bot.run_blocking` (`asyncio.to_thread`) wraps every DB and Gemini call in handlers. Tests: `tests/test_telegram_bot.py::TestEventLoopNotBlocked`.
+- **Prevention:** Never call blocking I/O directly in an `async def` handler. Wrap it in `run_blocking`.
+
+## Telegram Markdown broke on account tails and AI text
+
+- **Symptom:** Messages failed with "can't parse entities". Cards contain `****1234`, and Gemini's replies can contain `_` / `*`.
+- **Root cause:** Legacy `parse_mode="Markdown"` was used with unescaped dynamic content.
+- **Fix:** All bot messages use `parse_mode="HTML"`. `format_deposit_card` and Gemini's `message` are `html.escape`d. Tests: `test_no_markdown_parse_mode_left`, `test_format_deposit_card_escapes_html`.
+- **Prevention:** HTML parse mode only. Escape every interpolated value. Never reintroduce `"Markdown"`, which the regression test greps for.
+
+## Active deposit list silently truncated
+
+- **Symptom:** With enough data, `/list` and the dashboard could miss deposits.
+- **Root cause:** `get_all_active_deposits` used a full-table `scan` and ignored `LastEvaluatedKey` (1 MB page limit).
+- **Fix:** `DynamoDBHandler._query_all` queries `MaturityDateIndex` for `status=ACTIVE` and follows pagination. It is shared with `get_active_deposits_maturing_by`. Test: `tests/test_db.py::test_get_all_active_deposits_queries_index_with_pagination`.
+- **Prevention:** Every DynamoDB query or scan goes through `_query_all`, never a bare single call.

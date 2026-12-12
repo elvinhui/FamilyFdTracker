@@ -34,18 +34,8 @@ class DynamoDBHandler:
         self.table.put_item(Item=item)
         return deposit_id
 
-    def get_all_active_deposits(self) -> List[Dict[str, Any]]:
-        response = self.table.scan(
-            FilterExpression=Key('status').eq('ACTIVE')
-        )
-        return response.get('Items', [])
-
-    def get_active_deposits_maturing_by(self, end_date: str) -> List[Dict[str, Any]]:
-        """All ACTIVE deposits with maturity_date <= end_date (includes overdue), across all pages."""
-        query_kwargs = {
-            'IndexName': 'MaturityDateIndex',
-            'KeyConditionExpression': Key('status').eq('ACTIVE') & Key('maturity_date').lte(end_date),
-        }
+    def _query_all(self, **query_kwargs) -> List[Dict[str, Any]]:
+        """Run a query and follow LastEvaluatedKey until every page is read."""
         items = []
         while True:
             response = self.table.query(**query_kwargs)
@@ -54,6 +44,20 @@ class DynamoDBHandler:
             if not last_key:
                 return items
             query_kwargs = {**query_kwargs, 'ExclusiveStartKey': last_key}
+
+    def get_all_active_deposits(self) -> List[Dict[str, Any]]:
+        """All ACTIVE deposits, sorted by maturity date (GSI query instead of a full-table scan)."""
+        return self._query_all(
+            IndexName='MaturityDateIndex',
+            KeyConditionExpression=Key('status').eq('ACTIVE'),
+        )
+
+    def get_active_deposits_maturing_by(self, end_date: str) -> List[Dict[str, Any]]:
+        """All ACTIVE deposits with maturity_date <= end_date (includes overdue), across all pages."""
+        return self._query_all(
+            IndexName='MaturityDateIndex',
+            KeyConditionExpression=Key('status').eq('ACTIVE') & Key('maturity_date').lte(end_date),
+        )
 
     def update_status(self, deposit_id: str, current_status: str, new_status: str) -> bool:
         # DynamoDB requires the full primary key (Partition + Sort) to update/delete

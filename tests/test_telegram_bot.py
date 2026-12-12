@@ -1,5 +1,8 @@
 import os
 import sys
+import time
+import asyncio
+import inspect
 import unittest
 from unittest.mock import MagicMock, AsyncMock, patch
 
@@ -287,6 +290,106 @@ class TestDocumentImportPreview(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"CHAT_ID": "123456"}):
             await telegram_bot.handle_callback_query(update, context)
         self.assertNotIn('pending_import', context.user_data)
+
+
+BLOCKING_SECONDS = 0.3
+TICK_SECONDS = 0.02
+
+
+async def count_ticks_while(coro):
+    """Run coro while a ticker counts how often the event loop stays responsive."""
+    ticks = 0
+    done = asyncio.Event()
+
+    async def ticker():
+        nonlocal ticks
+        while not done.is_set():
+            await asyncio.sleep(TICK_SECONDS)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    try:
+        await coro
+    finally:
+        done.set()
+        await task
+    return ticks
+
+
+class TestEventLoopNotBlocked(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.mock_db = MagicMock()
+        telegram_bot.db = self.mock_db
+
+    async def test_gemini_call_does_not_block_event_loop(self):
+        self.mock_db.get_all_active_deposits.return_value = ACTIVE_DEPOSITS
+        model = MagicMock()
+
+        def slow_generate(prompt):
+            time.sleep(BLOCKING_SECONDS)
+            result = MagicMock()
+            result.text = '{"intent": "unknown", "message": "?"}'
+            return result
+
+        model.generate_content.side_effect = slow_generate
+        update = make_text_update("随便问问")
+        context = MagicMock()
+        context.user_data = {}
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}), patch.object(telegram_bot, "model", model):
+            ticks = await count_ticks_while(telegram_bot.handle_text_message(update, context))
+        # 阻塞调用会让 ticker 几乎不跑；放进线程后 ticker 应该持续运行
+        self.assertGreaterEqual(ticks, 5)
+
+    async def test_db_call_does_not_block_event_loop(self):
+        def slow_list():
+            time.sleep(BLOCKING_SECONDS)
+            return []
+
+        self.mock_db.get_all_active_deposits.side_effect = slow_list
+        update = make_text_update("/list")
+        context = MagicMock()
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}):
+            ticks = await count_ticks_while(telegram_bot.list_deposits(update, context))
+        self.assertGreaterEqual(ticks, 5)
+
+
+class TestHtmlParseMode(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.mock_db = MagicMock()
+        telegram_bot.db = self.mock_db
+
+    def test_no_markdown_parse_mode_left(self):
+        # Markdown 会被 ****1234 / 下划线等字符打断，统一用 HTML + 转义
+        self.assertNotIn('"Markdown"', inspect.getsource(telegram_bot))
+
+    async def test_list_uses_html(self):
+        self.mock_db.get_all_active_deposits.return_value = ACTIVE_DEPOSITS
+        update = make_text_update("/list")
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}):
+            await telegram_bot.list_deposits(update, MagicMock())
+        self.assertEqual(update.message.reply_text.call_args[1]["parse_mode"], "HTML")
+
+    async def test_start_uses_html(self):
+        update = make_text_update("/start")
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}):
+            await telegram_bot.start(update, MagicMock())
+        self.assertEqual(update.message.reply_text.call_args[1]["parse_mode"], "HTML")
+        self.assertIn("<b>", update.message.reply_text.call_args[0][0])
+
+    async def test_error_reply_does_not_leak_exception_details(self):
+        self.mock_db.get_all_active_deposits.return_value = ACTIVE_DEPOSITS
+        model = MagicMock()
+        model.generate_content.side_effect = Exception("SECRET internal stack detail")
+        update = make_text_update("改一下")
+        context = MagicMock()
+        context.user_data = {}
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}), patch.object(telegram_bot, "model", model):
+            await telegram_bot.handle_text_message(update, context)
+        self.assertNotIn("SECRET", update.message.reply_text.call_args[0][0])
+
+    def test_deposit_list_keyboard_has_row_per_deposit_plus_refresh(self):
+        keyboard = telegram_bot.build_deposit_list_keyboard(ACTIVE_DEPOSITS * 3)
+        self.assertEqual(len(keyboard), 4)
 
 
 if __name__ == '__main__':

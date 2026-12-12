@@ -1,4 +1,5 @@
 import re
+import html
 import json
 from datetime import datetime
 from typing import Optional, Tuple, Dict, Any, List
@@ -18,20 +19,20 @@ def is_authorized(chat_id: Any, allowed_chat_id: Optional[Any]) -> bool:
     return str(chat_id).strip() == allowed_str
 
 def format_deposit_card(deposit: Dict[str, Any], index: Optional[int] = None) -> str:
-    """Format a single Fixed Deposit record as a readable card."""
+    """Format a single Fixed Deposit record as a readable card (HTML-escaped for parse_mode=HTML)."""
     prefix = f"{index}. " if index is not None else ""
-    bank_code = deposit.get('bank_code', 'UNK')
-    account_tail = deposit.get('account_tail', '****')
-    
+    bank_code = html.escape(str(deposit.get('bank_code', 'UNK')))
+    account_tail = html.escape(str(deposit.get('account_tail', '****')))
+
     try:
         principal = float(deposit.get('principal_amount', 0.0))
         principal_str = f"${principal:,.2f}"
     except (ValueError, TypeError):
-        principal_str = f"${deposit.get('principal_amount', '0.00')}"
-        
-    rate = deposit.get('interest_rate', '0.00')
-    maturity_date = deposit.get('maturity_date', 'N/A')
-    
+        principal_str = html.escape(f"${deposit.get('principal_amount', '0.00')}")
+
+    rate = html.escape(str(deposit.get('interest_rate', '0.00')))
+    maturity_date = html.escape(str(deposit.get('maturity_date', 'N/A')))
+
     return (
         f"{prefix}🏦 {bank_code}\n"
         f"   🔢 账号: {account_tail}\n"
@@ -41,12 +42,12 @@ def format_deposit_card(deposit: Dict[str, Any], index: Optional[int] = None) ->
     )
 
 def format_deposit_list(deposits: List[Dict[str, Any]]) -> str:
-    """Format a list of deposits."""
+    """Format a list of deposits (HTML)."""
     if not deposits:
         return "ℹ️ 当前没有正在生效的存单记录 (No active deposits)。"
-    
+
     cards = [format_deposit_card(dep, index=i + 1) for i, dep in enumerate(deposits)]
-    return "📋 *当前有效定期存款列表 (Active FDs)*:\n\n" + "\n\n".join(cards)
+    return "📋 <b>当前有效定期存款列表 (Active FDs)</b>:\n\n" + "\n\n".join(cards)
 
 def validate_field_update(field: str, value_str: str) -> Tuple[bool, Any, str]:
     """
