@@ -9,8 +9,8 @@ services:
       - .env
     environment:
       - PYTHONUNBUFFERED=1
-    ports:
-      - "8501:8501" # Only mapped for local Streamlit dev; remove in prod if using strict tunnel
+    # 不对外暴露 8501：只允许经由 Caddy (basic_auth) 访问，Caddy 在 secure_net 内部访问 app:8501
+    # 本地调试需要直连时：docker compose run --service-ports 或临时加 ports
     networks:
       - secure_net
 

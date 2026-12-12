@@ -47,29 +47,38 @@ class DynamoDBHandler:
         )
         return response.get('Items', [])
 
-    def update_status(self, deposit_id: str, current_status: str, new_status: str):
+    def update_status(self, deposit_id: str, current_status: str, new_status: str) -> bool:
         # DynamoDB requires the full primary key (Partition + Sort) to update/delete
-        # Since status is the sort key, changing status actually means creating a new item and deleting the old one
-        response = self.table.get_item(
-            Key={
-                'deposit_id': deposit_id,
-                'status': current_status
-            }
-        )
-        if 'Item' in response:
-            item = response['Item']
-            # Delete old
-            self.table.delete_item(
-                Key={
-                    'deposit_id': deposit_id,
-                    'status': current_status
-                }
+        # Since status is the sort key, changing status actually means creating a new item and deleting the old one.
+        # Both steps run in one transaction so a failure can never leave the deposit deleted but not re-created.
+        old_key = {'deposit_id': deposit_id, 'status': current_status}
+        try:
+            response = self.table.get_item(Key=old_key)
+            if 'Item' not in response:
+                return False
+            new_item = {**response['Item'], 'status': new_status}
+            self.dynamodb.meta.client.transact_write_items(
+                TransactItems=[
+                    {
+                        'Delete': {
+                            'TableName': self.table_name,
+                            'Key': old_key,
+                            'ConditionExpression': 'attribute_exists(deposit_id)',
+                        }
+                    },
+                    {
+                        'Put': {
+                            'TableName': self.table_name,
+                            'Item': new_item,
+                            'ConditionExpression': 'attribute_not_exists(deposit_id)',
+                        }
+                    },
+                ]
             )
-            # Add new
-            item['status'] = new_status
-            self.table.put_item(Item=item)
             return True
-        return False
+        except Exception as e:
+            print(f"❌ Error changing status of deposit {deposit_id} ({current_status} -> {new_status}): {e}")
+            return False
 
     def get_deposit_by_id(self, deposit_id: str, status: str = 'ACTIVE') -> Optional[Dict[str, Any]]:
         try:
@@ -122,6 +131,8 @@ class DynamoDBHandler:
                     'status': status
                 },
                 UpdateExpression=update_expression,
+                # update_item upserts by default; never create a partial record for an unknown id
+                ConditionExpression='attribute_exists(deposit_id)',
                 ExpressionAttributeNames=expression_attribute_names,
                 ExpressionAttributeValues=expression_attribute_values
             )

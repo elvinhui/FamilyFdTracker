@@ -10,6 +10,8 @@ from bot_helpers import (
     validate_field_update,
     parse_gemini_nl_response,
     match_deposit_heuristically,
+    validate_extracted_deposit,
+    parse_gemini_deposit_list,
 )
 
 class TestBotHelpers(unittest.TestCase):
@@ -18,9 +20,10 @@ class TestBotHelpers(unittest.TestCase):
         self.assertTrue(is_authorized("123456", "123456"))
         self.assertFalse(is_authorized(999999, "123456"))
         self.assertFalse(is_authorized("999999", "123456"))
-        # If no allowed_chat_id is configured, allow for dev/open or check policy
-        self.assertTrue(is_authorized(123456, None))
-        self.assertTrue(is_authorized(123456, ""))
+        # 未配置 CHAT_ID 时必须拒绝访问 (fail closed)
+        self.assertFalse(is_authorized(123456, None))
+        self.assertFalse(is_authorized(123456, ""))
+        self.assertFalse(is_authorized(123456, "   "))
 
     def test_validate_field_update_amount(self):
         valid, val, msg = validate_field_update("principal_amount", "50000")
@@ -110,6 +113,55 @@ class TestBotHelpers(unittest.TestCase):
         matches = match_deposit_heuristically("把尾号 2222 的金额改成 5000", deposits)
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]['deposit_id'], '2')
+
+    def test_validate_extracted_deposit_valid(self):
+        item = {
+            "bank_code": "mbb",
+            "account_full": "1234-5678-90",
+            "principal": 50000,
+            "interest_rate": 3.85,
+            "maturity_date": "2026/12/31",
+        }
+        ok, clean, errors = validate_extracted_deposit(item)
+        self.assertTrue(ok)
+        self.assertEqual(errors, [])
+        self.assertEqual(clean, {
+            "bank_code": "MBB",
+            "account_full": "1234567890",
+            "principal": 50000.0,
+            "interest_rate": 3.85,
+            "maturity_date": "2026-12-31",
+        })
+
+    def test_validate_extracted_deposit_missing_fields_rejected(self):
+        ok, clean, errors = validate_extracted_deposit({"bank_code": "MBB"})
+        self.assertFalse(ok)
+        self.assertIsNone(clean)
+        # 缺失的账号、本金、利率、到期日都要报错，不能用默认值顶替
+        self.assertEqual(len(errors), 4)
+
+    def test_validate_extracted_deposit_bad_values_rejected(self):
+        item = {
+            "bank_code": "MBB",
+            "account_full": "12",
+            "principal": "abc",
+            "interest_rate": 3.85,
+            "maturity_date": "1970-13-01",
+        }
+        ok, clean, errors = validate_extracted_deposit(item)
+        self.assertFalse(ok)
+        self.assertEqual(len(errors), 3)
+
+    def test_validate_extracted_deposit_non_dict_rejected(self):
+        ok, clean, errors = validate_extracted_deposit("garbage")
+        self.assertFalse(ok)
+        self.assertTrue(errors)
+
+    def test_parse_gemini_deposit_list(self):
+        self.assertEqual(len(parse_gemini_deposit_list('[{"a": 1}, {"a": 2},]')), 2)
+        self.assertEqual(parse_gemini_deposit_list('```json\n{"a": 1}\n```'), [{"a": 1}])
+        self.assertEqual(parse_gemini_deposit_list("not json at all"), [])
+        self.assertEqual(parse_gemini_deposit_list('"just a string"'), [])
 
 if __name__ == '__main__':
     unittest.main()
