@@ -47,6 +47,7 @@ BOT_HEARTBEAT_FILE = Path("/tmp/bot_heartbeat")
 
 # Initialize Gemini
 gemini_api_key = os.getenv("GEMINI_API_KEY")
+gemini_model_name = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 if gemini_api_key:
     genai.configure(api_key=gemini_api_key)
     generation_config = {
@@ -57,9 +58,9 @@ if gemini_api_key:
         "response_mime_type": "application/json",
     }
     try:
-        model = genai.GenerativeModel(model_name="gemini-2.5-flash", generation_config=generation_config)
+        model = genai.GenerativeModel(model_name=gemini_model_name, generation_config=generation_config)
     except Exception:
-        model = genai.GenerativeModel(model_name="gemini-1.5-flash", generation_config=generation_config)
+        model = genai.GenerativeModel(model_name="gemini-3.5-flash-lite", generation_config=generation_config)
 else:
     model = None
 
