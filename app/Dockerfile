@@ -2,15 +2,20 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install dependencies
+# Install tzdata for accurate Asia/Kuala_Lumpur scheduling & logging
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends tzdata && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY . .
 
-# Expose Streamlit port
-EXPOSE 8501
+ENV PYTHONUNBUFFERED=1
+ENV TZ=Asia/Kuala_Lumpur
 
-# Command to run a script that starts both the schedule and streamlit
-CMD ["bash", "run.sh"]
+# Default command (overridden per service in docker-compose.yml)
+CMD ["streamlit", "run", "dashboard.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]

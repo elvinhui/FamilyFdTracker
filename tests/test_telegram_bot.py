@@ -385,6 +385,135 @@ class TestTelegramBotHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(context.user_data.get('pending_nl'))
         self.assertIn("无法匹配", update.message.reply_text.call_args_list[-1][0][0])
 
+    async def test_renewal_full_flow_creates_new_and_archives_old(self):
+        old_dep = {
+            "deposit_id": "dep-old",
+            "owner": "爸爸",
+            "bank_code": "MBB",
+            "account_tail": "****1234",
+            "principal_amount": "50000.0",
+            "interest_rate": "3.60",
+            "maturity_date": "2026-12-31",
+            "tenure_months": 6,
+            "maturity_instruction": "本息续存",
+        }
+        self.mock_db.get_deposit_by_id.return_value = old_dep
+        context = MagicMock()
+        context.user_data = {}
+
+        # Step 1: Click [🔄 续存]
+        cb1 = MagicMock()
+        q1 = MagicMock()
+        cb1.callback_query = q1
+        q1.answer = AsyncMock()
+        q1.message.chat_id = 123456
+        q1.from_user.id = 123456
+        q1.message.reply_text = AsyncMock()
+        q1.data = "renew:dep-old"
+
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}, clear=True):
+            await telegram_bot.handle_callback_query(cb1, context)
+        self.assertEqual(context.user_data["pending_renew"]["step"], "rate")
+
+        # Step 2: Reply with new rate
+        m_rate = MagicMock()
+        m_rate.callback_query = None
+        m_rate.effective_chat.id = 123456
+        m_rate.effective_user.id = 123456
+        m_rate.message.text = "4.05%"
+        m_rate.message.reply_text = AsyncMock()
+
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}, clear=True):
+            await telegram_bot.handle_text_message(m_rate, context)
+        self.assertEqual(context.user_data["pending_renew"]["step"], "date")
+        self.assertEqual(context.user_data["pending_renew"]["new_rate"], "4.05")
+
+        # Step 3: Reply with new maturity date
+        m_date = MagicMock()
+        m_date.callback_query = None
+        m_date.effective_chat.id = 123456
+        m_date.effective_user.id = 123456
+        m_date.message.text = "2027-06-30"
+        m_date.message.reply_text = AsyncMock()
+
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}, clear=True):
+            await telegram_bot.handle_text_message(m_date, context)
+        self.assertEqual(context.user_data["pending_renew"]["step"], "confirm")
+        self.mock_db.renew_deposit.assert_not_called()
+
+        # Step 4: Confirm renewal
+        cb2 = MagicMock()
+        q2 = MagicMock()
+        cb2.callback_query = q2
+        q2.answer = AsyncMock()
+        q2.edit_message_text = AsyncMock()
+        q2.message.chat_id = 123456
+        q2.from_user.id = 123456
+        q2.data = "renew_confirm"
+
+        self.mock_db.renew_deposit.return_value = {
+            "deposit_id": "dep-new",
+            "owner": "爸爸",
+            "bank_code": "MBB",
+            "account_tail": "****1234",
+            "principal_amount": "50000.0",
+            "interest_rate": "4.05",
+            "maturity_date": "2027-06-30",
+            "renewed_from_id": "dep-old",
+        }
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}, clear=True):
+            await telegram_bot.handle_callback_query(cb2, context)
+
+        self.mock_db.renew_deposit.assert_called_once_with(
+            old_deposit_id="dep-old",
+            new_interest_rate=4.05,
+            new_maturity_date="2027-06-30",
+            new_placement_date="2026-12-31",
+        )
+        self.assertIn("续存成功", q2.edit_message_text.call_args[0][0])
+
+    async def test_snooze_callback_updates_snoozed_until(self):
+        cb = MagicMock()
+        q = MagicMock()
+        cb.callback_query = q
+        q.answer = AsyncMock()
+        q.edit_message_text = AsyncMock()
+        q.message.chat_id = 123456
+        q.from_user.id = 123456
+        q.data = "snooze:dep-1:3"
+
+        self.mock_db.get_deposit_by_id.return_value = {"deposit_id": "dep-1", "bank_code": "MBB"}
+        self.mock_db.update_deposit.return_value = True
+
+        context = MagicMock()
+        context.user_data = {}
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}, clear=True):
+            await telegram_bot.handle_callback_query(cb, context)
+
+        self.mock_db.update_deposit.assert_called_once()
+        dep_arg, upd_arg = self.mock_db.update_deposit.call_args[0]
+        self.assertEqual(dep_arg, "dep-1")
+        self.assertIn("snoozed_until", upd_arg)
+        self.assertIn("3 天后", q.edit_message_text.call_args[0][0])
+
+    async def test_health_command_reports_heartbeat_and_count(self):
+        update = MagicMock()
+        update.callback_query = None
+        update.effective_chat.id = 123456
+        update.effective_user.id = 123456
+        update.message.reply_text = AsyncMock()
+
+        self.mock_db.get_scheduler_heartbeat.return_value = {"last_run_at": "2026-12-20T09:00:00+08:00"}
+        self.mock_db.get_all_active_deposits.return_value = [{"deposit_id": "1"}, {"deposit_id": "2"}]
+
+        context = MagicMock()
+        with patch.dict(os.environ, {"CHAT_ID": "123456"}, clear=True):
+            await telegram_bot.health_command(update, context)
+
+        reply = update.message.reply_text.call_args[0][0]
+        self.assertIn("ACTIVE 存单数: 2", reply)
+        self.assertIn("2026-12-20T09:00:00+08:00", reply)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,12 +1,63 @@
 services:
-  app:
+  dashboard:
     build: ./app
-    container_name: fd_automation_engine
+    image: familyfdtracker:latest
+    container_name: fd_dashboard
     restart: unless-stopped
+    command: ["streamlit", "run", "dashboard.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
     env_file:
       - .env
     environment:
       - PYTHONUNBUFFERED=1
+      - TZ=Asia/Kuala_Lumpur
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=5); exit(0 if r.status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      secure_net:
+        aliases:
+          - app
+
+  bot:
+    build: ./app
+    image: familyfdtracker:latest
+    container_name: fd_bot
+    restart: unless-stopped
+    command: ["python", "telegram_bot.py"]
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+      - TZ=Asia/Kuala_Lumpur
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; p='/tmp/bot_heartbeat'; exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 120 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - secure_net
+
+  scheduler:
+    build: ./app
+    image: familyfdtracker:latest
+    container_name: fd_scheduler
+    restart: unless-stopped
+    command: ["python", "main.py"]
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+      - TZ=Asia/Kuala_Lumpur
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; p='/tmp/scheduler_heartbeat'; exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 180 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     networks:
       - secure_net
 
@@ -16,6 +67,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - TZ=Asia/Kuala_Lumpur
     ports:
       - "80:80"
       - "443:443"
@@ -23,6 +76,15 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile
       - caddy_data:/data
       - caddy_config:/config
+    depends_on:
+      dashboard:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     networks:
       - secure_net
 
@@ -32,6 +94,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - TZ=Asia/Kuala_Lumpur
     command: tunnel --no-autoupdate run --token ${CF_TOKEN}
     networks:
       - secure_net

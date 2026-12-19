@@ -1,19 +1,45 @@
+import calendar
 import math
 import re
 import json
 from datetime import date, datetime
 from typing import Optional, Tuple, Dict, Any, List, Set
+from zoneinfo import ZoneInfo
 
+
+KL_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 
 INVALID_BANK_CODES = {"UNK", "UNKNOWN", "NA", "N/A", "NONE", "NULL", "TBD"}
 
+OWNER_OPTIONS = ["自己", "爸爸", "妈妈", "其他"]
+MATURITY_INSTRUCTION_OPTIONS = ["未定", "本息续存", "本金续存", "转入户口"]
+
+REMINDER_STAGES = (0, 1, 7, 14, 30)
+OVERDUE_REPEAT_DAYS = 7
+HEARTBEAT_WARN_HOURS = 25.0
+
 FIELD_LABELS = {
-    "principal_amount": "本金金额",
+    "principal_amount": "本金金额 (RM)",
     "interest_rate": "年利率 (%)",
     "maturity_date": "到期日",
     "bank_code": "银行代码",
     "account_tail": "账号尾号",
+    "owner": "持有人",
+    "placement_date": "存入日期",
+    "tenure_months": "期限 (月)",
+    "maturity_instruction": "到期指示",
+    "notes": "备注",
 }
+
+
+def kl_now() -> datetime:
+    """Return current timezone-aware datetime in Asia/Kuala_Lumpur."""
+    return datetime.now(KL_TZ)
+
+
+def kl_today() -> date:
+    """Return current date in Asia/Kuala_Lumpur."""
+    return kl_now().date()
 
 
 def parse_allowed_user_ids(raw: Optional[Any]) -> Set[str]:
@@ -85,37 +111,117 @@ def normalize_account_tail(value: Any) -> str:
     return f"****{tail_digits}"
 
 
-def format_deposit_card(deposit: Dict[str, Any], index: Optional[int] = None) -> str:
-    """Format a single Fixed Deposit record as a readable card."""
+def parse_iso_date(date_str: Optional[Any]) -> Optional[date]:
+    """Parse YYYY-MM-DD (or YYYY/MM/DD, YYYY.MM.DD) into date, returning None if invalid."""
+    if not date_str:
+        return None
+    cleaned = str(date_str).strip().replace("/", "-").replace(".", "-")
+    try:
+        return datetime.strptime(cleaned, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def compute_days_left(maturity_date_str: Optional[str], today: Optional[date] = None) -> Optional[int]:
+    """Return days remaining until maturity_date (negative if overdue), or None if unparseable."""
+    parsed = parse_iso_date(maturity_date_str)
+    if parsed is None:
+        return None
+    ref_today = today or kl_today()
+    return (parsed - ref_today).days
+
+
+def format_days_left_label(days_left: Optional[int]) -> str:
+    if days_left is None:
+        return "未知"
+    if days_left < 0:
+        return f"已过期 {abs(days_left)} 天"
+    if days_left == 0:
+        return "今天到期 (0 天)"
+    return f"剩余 {days_left} 天"
+
+
+def format_rm(value: Any) -> str:
+    """Format monetary amount in MYR (RM)."""
+    try:
+        num = float(str(value).replace(",", "").strip())
+        return f"RM {num:,.2f}"
+    except (ValueError, TypeError):
+        return f"RM {value if value is not None else '0.00'}"
+
+
+def sort_deposits_by_maturity(deposits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sort deposits ascending by maturity_date (invalid/missing dates last)."""
+    def _sort_key(dep: Dict[str, Any]):
+        parsed = parse_iso_date(dep.get("maturity_date"))
+        return (parsed is None, parsed or date.max, str(dep.get("bank_code", "")))
+    return sorted(deposits, key=_sort_key)
+
+
+def paginate_deposits(
+    deposits: List[Dict[str, Any]],
+    page: int = 1,
+    page_size: int = 5,
+) -> Tuple[List[Dict[str, Any]], int, int, int]:
+    """
+    Paginate sorted deposits.
+    Returns (page_items, current_page, total_pages, start_index_1based).
+    """
+    safe_size = max(1, page_size)
+    total = len(deposits)
+    total_pages = max(1, math.ceil(total / safe_size))
+    current_page = min(max(1, page), total_pages)
+    start_idx = (current_page - 1) * safe_size
+    return deposits[start_idx:start_idx + safe_size], current_page, total_pages, start_idx + 1
+
+
+def format_deposit_card(
+    deposit: Dict[str, Any],
+    index: Optional[int] = None,
+    today: Optional[date] = None,
+) -> str:
+    """Format a single Fixed Deposit record as a readable plain-text card in RM."""
     prefix = f"{index}. " if index is not None else ""
     bank_code = deposit.get('bank_code', 'UNK')
     account_tail = deposit.get('account_tail', '****')
-
-    try:
-        principal = float(deposit.get('principal_amount', 0.0))
-        principal_str = f"${principal:,.2f}"
-    except (ValueError, TypeError):
-        principal_str = f"${deposit.get('principal_amount', '0.00')}"
-
+    owner = deposit.get('owner') or '未指定'
+    principal_str = format_rm(deposit.get('principal_amount', 0.0))
     rate = deposit.get('interest_rate', '0.00')
     maturity_date = deposit.get('maturity_date', 'N/A')
+    days_left = compute_days_left(maturity_date, today=today)
+    days_str = format_days_left_label(days_left)
+    instruction = deposit.get('maturity_instruction') or '未定'
+    notes = (deposit.get('notes') or '').strip()
 
-    return (
-        f"{prefix}🏦 {bank_code}\n"
-        f"   🔢 账号: {account_tail}\n"
-        f"   💰 本金: {principal_str}\n"
-        f"   📈 利率: {rate}%\n"
-        f"   📅 到期日: {maturity_date}"
-    )
+    lines = [
+        f"{prefix}🏦 {bank_code} | 👤 {owner}",
+        f"   🔢 账号: {account_tail}",
+        f"   💰 本金: {principal_str}",
+        f"   📈 利率: {rate}%",
+        f"   📅 到期日: {maturity_date} ({days_str})",
+    ]
+    if instruction and instruction != "未定":
+        lines.append(f"   📌 到期指示: {instruction}")
+    if notes:
+        lines.append(f"   📝 备注: {notes}")
+    return "\n".join(lines)
 
 
-def format_deposit_list(deposits: List[Dict[str, Any]]) -> str:
-    """Format a list of deposits."""
+def format_deposit_list(
+    deposits: List[Dict[str, Any]],
+    page: int = 1,
+    page_size: int = 5,
+    today: Optional[date] = None,
+) -> str:
+    """Format a sorted, paginated list of deposits (kept safely under Telegram message limits)."""
     if not deposits:
         return "ℹ️ 当前没有正在生效的存单记录 (No active deposits)。"
 
-    cards = [format_deposit_card(dep, index=i + 1) for i, dep in enumerate(deposits)]
-    return "📋 当前有效定期存款列表 (Active FDs):\n\n" + "\n\n".join(cards)
+    sorted_deps = sort_deposits_by_maturity(deposits)
+    page_items, cur_page, total_pages, start_num = paginate_deposits(sorted_deps, page=page, page_size=page_size)
+    cards = [format_deposit_card(dep, index=start_num + i, today=today) for i, dep in enumerate(page_items)]
+    header = f"📋 当前有效定期存款列表 (共 {len(sorted_deps)} 笔 | 第 {cur_page}/{total_pages} 页):"
+    return header + "\n\n" + "\n\n".join(cards)
 
 
 def validate_field_update(field: str, value_str: str) -> Tuple[bool, Any, str]:
@@ -147,13 +253,11 @@ def validate_field_update(field: str, value_str: str) -> Tuple[bool, Any, str]:
         except ValueError:
             return False, None, "❌ 请输入有效的利率数值 (例如: 3.85)。"
 
-    elif field in ("maturity_date", "date"):
-        cleaned_date = cleaned.replace("/", "-").replace(".", "-").strip()
-        try:
-            parsed = datetime.strptime(cleaned_date, "%Y-%m-%d")
-            return True, parsed.strftime("%Y-%m-%d"), ""
-        except ValueError:
+    elif field in ("maturity_date", "date", "placement_date"):
+        parsed = parse_iso_date(cleaned)
+        if parsed is None:
             return False, None, "❌ 日期格式无效，请按照 YYYY-MM-DD 格式输入 (例如: 2026-12-31)。"
+        return True, parsed.strftime("%Y-%m-%d"), ""
 
     elif field in ("bank_code", "bank"):
         code = cleaned.upper()
@@ -166,6 +270,30 @@ def validate_field_update(field: str, value_str: str) -> Tuple[bool, Any, str]:
         if len(digits) >= 4:
             return True, f"****{digits[-4:]}", ""
         return False, None, "❌ 账号尾号需包含至少 4 位数字 (例如: 1234)。"
+
+    elif field == "owner":
+        if len(cleaned) > 20:
+            return False, None, "❌ 持有人名称不能超过 20 个字符。"
+        return True, cleaned, ""
+
+    elif field == "tenure_months":
+        try:
+            months = int(cleaned)
+            if months <= 0 or months > 120:
+                return False, None, "❌ 期限月数需在 1 到 120 之间。"
+            return True, months, ""
+        except ValueError:
+            return False, None, "❌ 请输入有效的整数月数 (例如: 6 或 12)。"
+
+    elif field == "maturity_instruction":
+        if cleaned not in MATURITY_INSTRUCTION_OPTIONS:
+            return False, None, f"❌ 到期指示需为以下之一: {', '.join(MATURITY_INSTRUCTION_OPTIONS)}。"
+        return True, cleaned, ""
+
+    elif field == "notes":
+        if len(cleaned) > 200:
+            return False, None, "❌ 备注长度不能超过 200 字。"
+        return True, cleaned, ""
 
     return False, None, f"未知字段: {field}"
 
@@ -180,7 +308,8 @@ IMPORTANT PRIVACY & ACCURACY RULES:
 - If a field is missing or unreadable, set its value to null. Do NOT invent placeholder values like "UNK", "0000", 0, or "1970-01-01".
 - "bank_code" should be a short uppercase bank code (e.g., "MBB", "PBB", "CIMB", "HLB", "RHB", "UOB", "OCBC", "HSBC", "AFFIN", "AMBANK").
 - "principal" and "interest_rate" must be numeric values (not strings).
-- "maturity_date" must be in "YYYY-MM-DD" format.
+- "maturity_date" and optional "placement_date" must be in "YYYY-MM-DD" format.
+- Optional "tenure_months" should be an integer if clearly shown (e.g. 6, 12), otherwise null.
 
 Return ONLY a valid JSON ARRAY of objects matching the schema below. Do NOT include comments or markdown formatting:
 [
@@ -189,7 +318,9 @@ Return ONLY a valid JSON ARRAY of objects matching the schema below. Do NOT incl
     "account_tail": "1234",
     "principal": 50000.00,
     "interest_rate": 3.85,
-    "maturity_date": "2026-12-31"
+    "placement_date": "2026-06-30",
+    "maturity_date": "2026-12-31",
+    "tenure_months": 6
   }
 ]
 """
@@ -239,7 +370,7 @@ def validate_ocr_record(
     Strictly validate a single OCR-extracted fixed deposit record.
     Returns (is_valid, normalized_record, error_messages).
     """
-    ref_today = today or datetime.now().date()
+    ref_today = today or kl_today()
     errors: List[str] = []
 
     # 1. Bank code
@@ -296,14 +427,31 @@ def validate_ocr_record(
     if raw_date is None or str(raw_date).strip() == "":
         errors.append("到期日缺失")
     else:
-        cleaned_d = str(raw_date).strip().replace("/", "-").replace(".", "-")
-        try:
-            parsed_d = datetime.strptime(cleaned_d, "%Y-%m-%d").date()
+        parsed_d = parse_iso_date(raw_date)
+        if parsed_d is None:
+            errors.append(f"到期日格式无效 ({raw_date!r}，应为 YYYY-MM-DD)")
+        else:
             maturity_str = parsed_d.strftime("%Y-%m-%d")
             if parsed_d < ref_today:
                 errors.append(f"到期日 {maturity_str} 早于今天 ({ref_today.strftime('%Y-%m-%d')})")
-        except ValueError:
-            errors.append(f"到期日格式无效 ({raw_date!r}，应为 YYYY-MM-DD)")
+
+    # Optional fields: placement_date, tenure_months, owner
+    placement_date = None
+    if item.get("placement_date"):
+        parsed_pd = parse_iso_date(item.get("placement_date"))
+        if parsed_pd:
+            placement_date = parsed_pd.strftime("%Y-%m-%d")
+
+    tenure_months = None
+    if item.get("tenure_months") is not None and str(item.get("tenure_months")).strip() != "":
+        try:
+            tm = int(item.get("tenure_months"))
+            if 1 <= tm <= 120:
+                tenure_months = tm
+        except (ValueError, TypeError):
+            pass
+
+    owner = str(item.get("owner")).strip() if item.get("owner") else "未指定"
 
     normalized = {
         "bank_code": bank_code or str(raw_bank or "缺失"),
@@ -311,6 +459,10 @@ def validate_ocr_record(
         "principal_amount": principal_val if principal_val is not None else raw_principal,
         "interest_rate": rate_val if rate_val is not None else raw_rate,
         "maturity_date": maturity_str or str(raw_date or "缺失"),
+        "placement_date": placement_date,
+        "tenure_months": tenure_months,
+        "owner": owner,
+        "currency": "MYR",
     }
     return len(errors) == 0, normalized, errors
 
@@ -336,7 +488,9 @@ def is_duplicate_deposit(candidate: Dict[str, Any], active_deposits: List[Dict[s
     cand_bank = str(candidate.get("bank_code", "")).strip().upper()
     cand_tail = extract_account_tail_digits(candidate.get("account_tail") or candidate.get("account_full"))
     cand_date = str(candidate.get("maturity_date", "")).strip()
-    cand_principal = _to_rounded_float(candidate.get("principal_amount") if "principal_amount" in candidate else candidate.get("principal"))
+    cand_principal = _to_rounded_float(
+        candidate.get("principal_amount") if "principal_amount" in candidate else candidate.get("principal")
+    )
 
     if not (cand_bank and cand_tail and cand_date and cand_principal is not None):
         return False
@@ -369,16 +523,21 @@ def format_ocr_preview_card(
     """Format a preview card for one OCR-extracted deposit."""
     principal_raw = record.get("principal_amount")
     principal_num = _to_rounded_float(principal_raw)
-    principal_disp = f"${principal_num:,.2f}" if principal_num is not None else str(principal_raw)
+    principal_disp = f"RM {principal_num:,.2f}" if principal_num is not None else str(principal_raw)
 
     lines = [
         f"📄 存单识别预览 ({index}/{total})",
+        f"👤 持有人: {record.get('owner') or '未指定'}",
         f"🏦 银行: {record.get('bank_code', '缺失')}",
         f"🔢 账号尾号: {record.get('account_tail', '缺失')}",
         f"💰 本金: {principal_disp}",
         f"📈 利率: {record.get('interest_rate', '缺失')}%",
         f"📅 到期日: {record.get('maturity_date', '缺失')}",
     ]
+    if record.get("placement_date"):
+        lines.append(f"🗓️ 存入日: {record['placement_date']}")
+    if record.get("tenure_months"):
+        lines.append(f"⏱️ 期限: {record['tenure_months']} 个月")
 
     if errors:
         lines.append("")
@@ -403,6 +562,7 @@ def format_nl_preview(
     """Format confirmation preview message for natural language update or archive."""
     bank = deposit.get("bank_code", "UNK")
     tail = deposit.get("account_tail", "****")
+    owner = deposit.get("owner") or "未指定"
     maturity = deposit.get("maturity_date", "N/A")
     dep_id = deposit.get("deposit_id", "")
 
@@ -418,7 +578,7 @@ def format_nl_preview(
 
     lines = [
         f"✏️ 请确认修改操作：",
-        f"目标存单: 🏦 {bank} ({tail}) | 到期日 {maturity} | ID: {dep_id[:8]}",
+        f"目标存单: 🏦 {bank} ({tail}) | 👤 {owner} | 到期日 {maturity} | ID: {dep_id[:8]}",
         "",
         "变更明细：",
     ]
@@ -431,6 +591,245 @@ def format_nl_preview(
     return "\n".join(lines)
 
 
+def add_months(base_date: date, months: int) -> date:
+    """Add calendar months to a date, clamping day to end-of-month."""
+    month_idx = base_date.month - 1 + months
+    year = base_date.year + month_idx // 12
+    month = month_idx % 12 + 1
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(base_date.day, last_day))
+
+
+def infer_tenure_months(deposit: Dict[str, Any]) -> Optional[int]:
+    """Infer deposit tenure in months from tenure_months or placement_date/maturity_date."""
+    raw_tenure = deposit.get("tenure_months")
+    if raw_tenure is not None and str(raw_tenure).strip() != "":
+        try:
+            tm = int(raw_tenure)
+            if tm > 0:
+                return tm
+        except (ValueError, TypeError):
+            pass
+
+    start = parse_iso_date(deposit.get("placement_date"))
+    end = parse_iso_date(deposit.get("maturity_date"))
+    if start and end and end > start:
+        approx = round((end - start).days / 30.4375)
+        if approx >= 1:
+            return int(approx)
+    return None
+
+
+def suggest_renewal_maturity_date(
+    deposit: Dict[str, Any],
+    today: Optional[date] = None,
+) -> Tuple[str, str]:
+    """
+    Suggest a new maturity date for renewing a deposit based on original tenure.
+    Returns (suggested_date_yyyy_mm_dd, explanation_string).
+    """
+    ref_today = today or kl_today()
+    old_maturity = parse_iso_date(deposit.get("maturity_date"))
+    base_date = old_maturity if (old_maturity and old_maturity >= ref_today) else (old_maturity or ref_today)
+    if base_date < ref_today:
+        base_date = ref_today
+
+    tenure = infer_tenure_months(deposit)
+    if tenure:
+        suggested = add_months(base_date, tenure)
+        reason = f"按原期限 {tenure} 个月推算"
+    else:
+        suggested = add_months(base_date, 12)
+        reason = "原存单未记录期限，默认按 12 个月推算"
+
+    return suggested.strftime("%Y-%m-%d"), reason
+
+
+def format_renewal_confirm_card(
+    old_deposit: Dict[str, Any],
+    new_rate: str,
+    new_maturity_date: str,
+    new_placement_date: str,
+) -> str:
+    """Format confirmation card before creating renewed deposit and archiving old one."""
+    owner = old_deposit.get("owner") or "未指定"
+    bank = old_deposit.get("bank_code", "UNK")
+    tail = old_deposit.get("account_tail", "****")
+    principal = format_rm(old_deposit.get("principal_amount", 0.0))
+    instruction = old_deposit.get("maturity_instruction") or "未定"
+    old_rate = old_deposit.get("interest_rate", "N/A")
+    old_maturity = old_deposit.get("maturity_date", "N/A")
+
+    return (
+        "🔄 请确认续存操作：\n\n"
+        "【新存单】\n"
+        f"  👤 持有人: {owner}\n"
+        f"  🏦 银行: {bank}\n"
+        f"  🔢 账号尾号: {tail}\n"
+        f"  💰 本金: {principal}\n"
+        f"  📈 新利率: {new_rate}% (原 {old_rate}%)\n"
+        f"  🗓️ 起息/存入日: {new_placement_date}\n"
+        f"  📅 新到期日: {new_maturity_date} (原 {old_maturity})\n"
+        f"  📌 到期指示: {instruction}\n\n"
+        "【旧存单处理】\n"
+        f"  • 原存单 ({bank} {tail} / {old_maturity}) 将自动归档为 CLOSED，新存单关联 renewed_from_id。\n\n"
+        "请点击下方按钮确认或取消："
+    )
+
+
+def evaluate_deposit_reminder(
+    deposit: Dict[str, Any],
+    today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate whether an ACTIVE deposit should trigger a reminder today.
+
+    Rules:
+    - Stages: 30, 14, 7, 1, 0 days remaining.
+    - Pick the current applicable stage (smallest stage s in [0,1,7,14,30] with days_left <= s).
+    - Each stage is sent at most once (recorded in notified_stages).
+    - If downtime caused missed stages, only the current stage is sent once (no burst of old stages).
+    - If overdue (days_left < 0) and still ACTIVE: send once immediately, then repeat every 7 days.
+    - If snoozed_until is set and today < snoozed_until: suppress reminders.
+    """
+    ref_today = today or kl_today()
+    maturity = parse_iso_date(deposit.get("maturity_date"))
+    if maturity is None:
+        return {
+            "should_send": False,
+            "stage": None,
+            "days_left": None,
+            "reason": "invalid_date",
+            "updates": {},
+        }
+
+    days_left = (maturity - ref_today).days
+
+    snoozed_until = parse_iso_date(deposit.get("snoozed_until"))
+    if snoozed_until is not None and ref_today < snoozed_until:
+        return {
+            "should_send": False,
+            "stage": None,
+            "days_left": days_left,
+            "reason": f"snoozed_until_{snoozed_until.strftime('%Y-%m-%d')}",
+            "updates": {},
+        }
+
+    notified = [str(x) for x in (deposit.get("notified_stages") or [])]
+
+    if days_left >= 0:
+        current_stage: Optional[str] = None
+        for stage_days in REMINDER_STAGES:
+            if days_left <= stage_days:
+                current_stage = str(stage_days)
+                break
+
+        if current_stage is None:
+            return {
+                "should_send": False,
+                "stage": None,
+                "days_left": days_left,
+                "reason": "not_due_yet",
+                "updates": {},
+            }
+
+        if current_stage in notified:
+            return {
+                "should_send": False,
+                "stage": current_stage,
+                "days_left": days_left,
+                "reason": "already_notified",
+                "updates": {},
+            }
+
+        updated_stages = notified + [current_stage]
+        return {
+            "should_send": True,
+            "stage": current_stage,
+            "days_left": days_left,
+            "reason": "stage_due",
+            "updates": {"notified_stages": updated_stages},
+        }
+
+    # Overdue (days_left < 0)
+    today_str = ref_today.strftime("%Y-%m-%d")
+    last_overdue = parse_iso_date(deposit.get("last_overdue_notified_at"))
+    if last_overdue is None:
+        updated_stages = notified if "overdue" in notified else notified + ["overdue"]
+        return {
+            "should_send": True,
+            "stage": "overdue",
+            "days_left": days_left,
+            "reason": "overdue_first",
+            "updates": {
+                "notified_stages": updated_stages,
+                "last_overdue_notified_at": today_str,
+            },
+        }
+
+    days_since_last = (ref_today - last_overdue).days
+    if days_since_last >= OVERDUE_REPEAT_DAYS:
+        return {
+            "should_send": True,
+            "stage": "overdue",
+            "days_left": days_left,
+            "reason": "overdue_repeat_7d",
+            "updates": {
+                "last_overdue_notified_at": today_str,
+            },
+        }
+
+    return {
+        "should_send": False,
+        "stage": "overdue",
+        "days_left": days_left,
+        "reason": "overdue_cooldown",
+        "updates": {},
+    }
+
+
+def format_health_report(
+    heartbeat: Optional[Dict[str, Any]],
+    active_count: int,
+    now: Optional[datetime] = None,
+) -> str:
+    """Format /health status report including 25-hour stale scheduler heartbeat warning."""
+    ref_now = now or kl_now()
+    lines = [
+        "🩺 系统健康状态 (System Health)",
+        "",
+        "🤖 Bot 状态: 🟢 运行正常",
+        f"📋 ACTIVE 存单数: {active_count}",
+    ]
+
+    if not heartbeat or not heartbeat.get("last_run_at"):
+        lines.append("⏰ Scheduler 上次运行: 无记录")
+        lines.append("")
+        lines.append("⚠️ 警告：未检测到 Scheduler 心跳记录（超过 25 小时未运行或尚未启动），请检查 scheduler 服务！")
+        return "\n".join(lines)
+
+    last_run_str = str(heartbeat["last_run_at"])
+    try:
+        last_dt = datetime.fromisoformat(last_run_str)
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=KL_TZ)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=KL_TZ)
+        elapsed_hours = (ref_now - last_dt).total_seconds() / 3600.0
+        lines.append(f"⏰ Scheduler 上次运行: {last_run_str} (距今 {elapsed_hours:.1f} 小时)")
+        if elapsed_hours > HEARTBEAT_WARN_HOURS:
+            lines.append("")
+            lines.append(f"⚠️ 警告：Scheduler 心跳已超过 25 小时未更新 ({elapsed_hours:.1f}h)，请立即检查 scheduler 容器！")
+        else:
+            lines.append("🟢 Scheduler 状态: 心跳正常")
+    except ValueError:
+        lines.append(f"⏰ Scheduler 上次运行: {last_run_str} (时间格式异常)")
+        lines.append("")
+        lines.append("⚠️ 警告：无法解析 Scheduler 心跳时间，请检查 scheduler 服务！")
+
+    return "\n".join(lines)
+
+
 def parse_gemini_nl_response(raw_text: str) -> Dict[str, Any]:
     """Parse JSON output from Gemini NL prompt."""
     text = raw_text.strip()
@@ -439,7 +838,6 @@ def parse_gemini_nl_response(raw_text: str) -> Dict[str, Any]:
     elif "```" in text:
         text = text.split("```")[1].strip()
 
-    # Clean up trailing commas
     text = re.sub(r',\s*\}', '}', text)
     text = re.sub(r',\s*\]', ']', text)
 
@@ -473,17 +871,18 @@ def match_deposit_heuristically(query: str, deposits: List[Dict[str, Any]]) -> L
     query_lower = query.lower()
     matches = []
 
-    # 1. Match account tail digits (e.g. 1234)
     account_digits = re.findall(r'\b\d{4}\b', query)
 
     for dep in deposits:
         dep_tail = dep.get('account_tail', '').replace('*', '')
         bank = dep.get('bank_code', '').lower()
+        owner = (dep.get('owner') or '').lower()
 
         tail_matched = any(d in dep_tail for d in account_digits) if account_digits else False
-        bank_matched = bank and (bank in query_lower)
+        bank_matched = bool(bank and (bank in query_lower))
+        owner_matched = bool(owner and owner != '未指定' and (owner in query_lower))
 
-        if tail_matched or bank_matched:
+        if tail_matched or bank_matched or owner_matched:
             matches.append(dep)
 
     return matches
@@ -495,11 +894,14 @@ def build_nl_prompt(user_text: str, active_deposits: List[Dict[str, Any]]) -> st
     for dep in active_deposits:
         deposits_summary.append({
             "deposit_id": dep.get("deposit_id"),
+            "owner": dep.get("owner") or "未指定",
             "bank_code": dep.get("bank_code"),
             "account_tail": dep.get("account_tail"),
             "principal_amount": dep.get("principal_amount"),
             "interest_rate": dep.get("interest_rate"),
-            "maturity_date": dep.get("maturity_date")
+            "maturity_date": dep.get("maturity_date"),
+            "maturity_instruction": dep.get("maturity_instruction") or "未定",
+            "notes": dep.get("notes") or "",
         })
 
     return f"""
@@ -513,13 +915,16 @@ User message:
 "{user_text}"
 
 Analyze the user's intent:
-1. Identify if the intent is "update" (modifying amount, rate, date, bank), "archive" (closing, maturing, or deleting a deposit), "query" (asking about deposits), or "unknown".
-2. Match the specific deposit from the list above based on bank code, account number/tail, amount, or date mentioned in the user message.
+1. Identify if the intent is "update" (modifying amount, rate, date, bank, owner, maturity_instruction, notes), "archive" (closing, maturing, or deleting a deposit), "query" (asking about deposits), or "unknown".
+2. Match the specific deposit from the list above based on owner, bank code, account number/tail, amount, or date mentioned in the user message.
 3. If intent is "update", specify the fields to update in the "updates" object with standardized keys:
    - "principal_amount": numeric float string (e.g. "60000.0")
    - "interest_rate": numeric float string (e.g. "4.15")
    - "maturity_date": "YYYY-MM-DD"
    - "bank_code": uppercase bank code (e.g. "MBB")
+   - "owner": owner label (e.g. "爸爸", "妈妈", "自己", "其他")
+   - "maturity_instruction": one of "本息续存", "本金续存", "转入户口", "未定"
+   - "notes": short note string
 4. If multiple deposits match and it is ambiguous, set "deposit_id": null and explain the ambiguity in "message".
 5. Return ONLY a valid JSON object matching this schema:
 {{
@@ -529,7 +934,10 @@ Analyze the user's intent:
     "principal_amount": "...",
     "interest_rate": "...",
     "maturity_date": "...",
-    "bank_code": "..."
+    "bank_code": "...",
+    "owner": "...",
+    "maturity_instruction": "...",
+    "notes": "..."
   }},
   "message": "A polite, friendly explanation in Chinese of what was changed or clarifying questions if ambiguous."
 }}

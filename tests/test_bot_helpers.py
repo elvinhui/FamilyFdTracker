@@ -200,18 +200,50 @@ class TestBotHelpers(unittest.TestCase):
     def test_format_deposit_card(self):
         deposit = {
             'deposit_id': 'id-1',
+            'owner': '爸爸',
             'bank_code': 'MBB',
             'account_tail': '****1234',
             'principal_amount': '50000',
             'interest_rate': '3.85',
-            'maturity_date': '2025-12-31'
+            'maturity_date': '2026-12-31'
         }
-        text = format_deposit_card(deposit, index=1)
-        self.assertIn("1. 🏦 MBB", text)
+        text = format_deposit_card(deposit, index=1, today=date(2026, 12, 20))
+        self.assertIn("1. 🏦 MBB | 👤 爸爸", text)
         self.assertIn("****1234", text)
-        self.assertIn("50,000", text)
+        self.assertIn("RM 50,000.00", text)
+        self.assertNotIn("$50,000", text)
         self.assertIn("3.85%", text)
-        self.assertIn("2025-12-31", text)
+        self.assertIn("2026-12-31", text)
+        self.assertIn("剩余 11 天", text)
+
+    def test_format_deposit_list_sorted_and_paginated(self):
+        from bot_helpers import sort_deposits_by_maturity, paginate_deposits, suggest_renewal_maturity_date
+        deposits = [
+            {'deposit_id': f'd{i}', 'bank_code': 'MBB', 'account_tail': f'****000{i}',
+             'principal_amount': '10000', 'interest_rate': '3.5',
+             'maturity_date': f'2027-0{(i % 9) + 1}-15'}
+            for i in range(12)
+        ]
+        sorted_deps = sort_deposits_by_maturity(deposits)
+        dates = [d['maturity_date'] for d in sorted_deps]
+        self.assertEqual(dates, sorted(dates))
+
+        page1_items, cur, total_pages, start = paginate_deposits(sorted_deps, page=1, page_size=5)
+        self.assertEqual(len(page1_items), 5)
+        self.assertEqual(cur, 1)
+        self.assertEqual(total_pages, 3)
+        self.assertEqual(start, 1)
+
+        text_p1 = format_deposit_list(deposits, page=1, page_size=5, today=date(2026, 12, 20))
+        self.assertIn("第 1/3 页", text_p1)
+        self.assertLess(len(text_p1), 4096)
+
+        suggested, reason = suggest_renewal_maturity_date(
+            {'maturity_date': '2026-12-31', 'tenure_months': 6},
+            today=date(2026, 12, 20),
+        )
+        self.assertEqual(suggested, '2027-06-30')
+        self.assertIn("6 个月", reason)
 
     def test_parse_gemini_nl_response_clean(self):
         raw = '{"intent": "update", "deposit_id": "dep-1", "updates": {"principal_amount": "60000.0"}, "message": "Updated"}'
