@@ -6,7 +6,7 @@
 
 ## 系统架构
 
-系统采用 Docker Compose 拆分为 5 个独立服务，运行在同一内部网络 `secure_net` 中（全部使用 `TZ=Asia/Kuala_Lumpur`）：
+系统采用 Docker Compose 拆分为 4 个独立服务，运行在同一内部网络 `secure_net` 中（全部使用 `TZ=Asia/Kuala_Lumpur`）：
 
 | 服务 | 容器名 | 说明 | 对外端口 |
 | :--- | :--- | :--- | :--- |
@@ -14,7 +14,6 @@
 | `bot` | `fd_bot` | Telegram Bot（fail-closed 鉴权、OCR 预览确认、NL 修改确认、一键续存、`/health`） | 无（出站轮询） |
 | `scheduler` | `fd_scheduler` | 每日 09:00 (KL) 检查到期存单、发送分档提醒与过期提醒、写入 DynamoDB 心跳 | 无（出站通知） |
 | `caddy` | `caddy_proxy` | HTTPS 自动签发证书 + HTTP Basic Auth 鉴权 + 反向代理到 `dashboard:8501` | `80`, `443` |
-| `cloudflared` | `secure_tunnel` | Cloudflare Tunnel 零信任通道（通过 `.env` 的 `CF_TOKEN` 启动） | 无（出站隧道） |
 
 `dashboard`、`bot`、`scheduler` 共用同一镜像 `familyfdtracker:latest`，各自配置 `restart: unless-stopped` 与独立的 `healthcheck`。
 
@@ -82,7 +81,7 @@ cp -p .env ".env.bak.$TS"
 git pull origin main
 docker compose up -d --build
 
-# 3. 检查 5 个服务运行状态与健康检查
+# 3. 检查 4 个服务运行状态与健康检查
 docker compose ps
 ```
 

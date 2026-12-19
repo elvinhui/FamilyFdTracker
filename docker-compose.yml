@@ -17,9 +17,7 @@ services:
       retries: 3
       start_period: 20s
     networks:
-      secure_net:
-        aliases:
-          - app
+      - secure_net
 
   bot:
     build: ./app
@@ -85,18 +83,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    networks:
-      - secure_net
-
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: secure_tunnel
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      - TZ=Asia/Kuala_Lumpur
-    command: tunnel --no-autoupdate run --token ${CF_TOKEN}
     networks:
       - secure_net
 
