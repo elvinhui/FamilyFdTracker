@@ -88,7 +88,7 @@ class DynamoDBHandler:
         self.dynamodb = boto3.resource('dynamodb', region_name=self.region)
         self.table_name = os.getenv('DYNAMODB_TABLE', 'FamilyFixedDeposits')
         self.table = self.dynamodb.Table(self.table_name)
-        self.client = self.dynamodb.meta.client
+        self.client = boto3.client('dynamodb', region_name=self.region)
 
     def mask_account(self, account_str: Optional[str]) -> str:
         if not account_str:

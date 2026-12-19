@@ -7,8 +7,8 @@ from unittest.mock import MagicMock
 mock_boto3 = MagicMock()
 mock_dynamodb = MagicMock()
 mock_client = MagicMock()
-mock_dynamodb.meta.client = mock_client
 mock_boto3.resource.return_value = mock_dynamodb
+mock_boto3.client.return_value = mock_client
 sys.modules['boto3'] = mock_boto3
 sys.modules['boto3.dynamodb'] = MagicMock()
 sys.modules['boto3.dynamodb.conditions'] = MagicMock()
@@ -22,7 +22,7 @@ class TestDynamoDBHandler(unittest.TestCase):
         self.mock_table = MagicMock()
         self.mock_client = MagicMock()
         mock_dynamodb.Table.return_value = self.mock_table
-        mock_dynamodb.meta.client = self.mock_client
+        mock_boto3.client.return_value = self.mock_client
         self.handler = DynamoDBHandler()
         self.handler.table = self.mock_table
         self.handler.client = self.mock_client
