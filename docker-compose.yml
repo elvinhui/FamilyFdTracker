@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   app:
     build: ./app
@@ -9,8 +7,6 @@ services:
       - .env
     environment:
       - PYTHONUNBUFFERED=1
-    ports:
-      - "8501:8501" # Only mapped for local Streamlit dev; remove in prod if using strict tunnel
     networks:
       - secure_net
 
@@ -27,6 +23,16 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile
       - caddy_data:/data
       - caddy_config:/config
+    networks:
+      - secure_net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: secure_tunnel
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: tunnel --no-autoupdate run --token ${CF_TOKEN}
     networks:
       - secure_net
 
